@@ -1,0 +1,30 @@
+/// `vicinae server` runs the launcher; the other commands talk to a running one.
+namespace vicinae
+
+const USAGE: str = "Usage: vicinae [server | toggle | open | close | ping | quit | version]"
+
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text)) }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let verb = if args.is_empty() { "server" } else { args[0].clone() }
+    let path = vicinae.server.socket_path(vicinae.files.Places.read())
+    match verb {
+        "server" => provide { ui.WindowHost, ui.WaylandHost } { return vicinae.server.run() }
+        "toggle" | "open" | "close" | "ping" | "quit" => {
+            let .Some(reply) = vicinae.client.send(path, verb) else {
+                std.sys.Stdio.eprintln("vicinae: the server is not running; start it with `vicinae server`")
+                return 1
+            }
+            say(reply)
+        }
+        "clip" => vicinae.client.clip(path)
+        "version" => say("vicinae 0.1.0 (blood)\n")
+        "help" | "--help" | "-h" => say("$USAGE\n")
+        _ => {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    0
+}

@@ -1,0 +1,354 @@
+/// The fzf v2 matcher Vicinae ranks with (`src/lib/fuzzy/include/fuzzy/fzf.hpp`), same constants
+/// and same per-word quality rule, so results come out in the same order.
+namespace vicinae.fzf
+
+pub const MIN_QUALITY: i64 = 60
+pub const FRECENCY_WEIGHT: f64 = 6.0
+
+const SCORE_MATCH: i64 = 16
+const GAP_START: i64 = -3
+const GAP_EXTENSION: i64 = -1
+const BONUS_BOUNDARY: i64 = 8
+const BONUS_CONSECUTIVE: i64 = 4
+
+@derive(Copy, Eq)
+enum Class { White, NonWord, Delimiter, Lower, Upper, Number }
+
+@derive(Copy, Eq, Show)
+pub struct Hit { score: i64 = 0, coherent: bool = true }
+
+@derive(Copy, Eq, Show)
+pub struct Score { score: i64 = 0, quality: i64 = 0 }
+
+/// Reusable rows, so scoring an item allocates nothing once warm.
+pub struct Matcher {
+    text: Vec<u8> = Vec.new()
+    bonus: Vec<i64> = Vec.new()
+    first: Vec<u64> = Vec.new()
+    h: Vec<i64> = Vec.new()
+    c: Vec<i64> = Vec.new()
+}
+
+pub struct Word { text: str, self_score: i64 }
+
+pub struct Query { words: Vec<Word> }
+
+fn class_of(b: u8) -> Class {
+    if b >= 'a' && b <= 'z' { return .Lower }
+    if b >= 'A' && b <= 'Z' { return .Upper }
+    if b >= '0' && b <= '9' { return .Number }
+    if b >= 128 { return .NonWord }
+    match b {
+        ' ' | 9 | 10 | 11 | 12 | 13 => .White
+        '/' | ',' | ':' | ';' | '|' => .Delimiter
+        _ => .NonWord
+    }
+}
+
+fn bonus_for(prev: Class, cur: Class) -> i64 {
+    if !(cur is .White | .NonWord) {
+        match prev {
+            .White => return BONUS_BOUNDARY + 2
+            .Delimiter => return BONUS_BOUNDARY + 1
+            .NonWord => return BONUS_BOUNDARY
+            _ => ()
+        }
+    }
+    if (prev is .Lower && cur is .Upper) || (!(prev is .Number) && cur is .Number) {
+        return BONUS_BOUNDARY + GAP_EXTENSION
+    }
+    match cur {
+        .NonWord | .Delimiter => BONUS_BOUNDARY
+        .White => BONUS_BOUNDARY + 2
+        _ => 0
+    }
+}
+
+fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+fn imax(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// `text` lowercased with Latin diacritics folded to their base letter.
+pub fn fold(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        let base = fold_char(ch)
+        std.text.push_scalar(mut out, if base != 0 { base.to_u32() } else { ch })
+    }
+    out
+}
+
+/// The ASCII letter `ch` folds to, case kept, or 0 when it has none.
+fn fold_char(ch: u32) -> u8 {
+    if ch < 128 { return ch.to_u8() }
+    match ch {
+        0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC4 | 0xC5 | 0x100 | 0x102 | 0x104 => 'A'
+        0xE0 | 0xE1 | 0xE2 | 0xE3 | 0xE4 | 0xE5 | 0x101 | 0x103 | 0x105 => 'a'
+        0xC7 | 0x106 | 0x108 | 0x10A | 0x10C => 'C'
+        0xE7 | 0x107 | 0x109 | 0x10B | 0x10D => 'c'
+        0x10E | 0x110 => 'D'
+        0x10F | 0x111 => 'd'
+        0xC8 | 0xC9 | 0xCA | 0xCB | 0x112 | 0x114 | 0x116 | 0x118 | 0x11A => 'E'
+        0xE8 | 0xE9 | 0xEA | 0xEB | 0x113 | 0x115 | 0x117 | 0x119 | 0x11B => 'e'
+        0x11C | 0x11E | 0x120 | 0x122 => 'G'
+        0x11D | 0x11F | 0x121 | 0x123 => 'g'
+        0xCC | 0xCD | 0xCE | 0xCF | 0x128 | 0x12A | 0x12C | 0x12E | 0x130 => 'I'
+        0xEC | 0xED | 0xEE | 0xEF | 0x129 | 0x12B | 0x12D | 0x12F | 0x131 => 'i'
+        0x139 | 0x13B | 0x13D | 0x141 => 'L'
+        0x13A | 0x13C | 0x13E | 0x142 => 'l'
+        0xD1 | 0x143 | 0x145 | 0x147 => 'N'
+        0xF1 | 0x144 | 0x146 | 0x148 => 'n'
+        0xD2 | 0xD3 | 0xD4 | 0xD5 | 0xD6 | 0xD8 | 0x14C | 0x14E | 0x150 => 'O'
+        0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 | 0xF8 | 0x14D | 0x14F | 0x151 => 'o'
+        0x154 | 0x156 | 0x158 => 'R'
+        0x155 | 0x157 | 0x159 => 'r'
+        0x15A | 0x15C | 0x15E | 0x160 => 'S'
+        0x15B | 0x15D | 0x15F | 0x161 => 's'
+        0x162 | 0x164 | 0x21A => 'T'
+        0x163 | 0x165 | 0x21B => 't'
+        0xD9 | 0xDA | 0xDB | 0xDC | 0x168 | 0x16A | 0x16C | 0x16E | 0x170 | 0x172 => 'U'
+        0xF9 | 0xFA | 0xFB | 0xFC | 0x169 | 0x16B | 0x16D | 0x16F | 0x171 | 0x173 => 'u'
+        0xDD | 0x178 => 'Y'
+        0xFD | 0xFF => 'y'
+        0x179 | 0x17B | 0x17D => 'Z'
+        0x17A | 0x17C | 0x17E => 'z'
+        _ => 0
+    }
+}
+
+fn refill(mut v: Vec<i64>, n: u64) {
+    v.clear()
+    for _ in 0..n { v.push(0) }
+}
+
+/// Matches `pattern` in `text`; both already folded. `.None` when some byte is missing.
+pub fn Matcher.find(mut m: Matcher, text: str, pattern: str) -> Option<Hit> {
+    let n = text.len()
+    let k = pattern.len()
+    if k == 0 { return .Some(Hit {}) }
+    if k > n { return .None }
+    m.text.clear()
+    m.bonus.clear()
+    m.first.clear()
+    let prev: Class = .White
+    let pix: u64 = 0
+    let last: u64 = 0
+    for i in 0..n {
+        let raw = text.byte(i)
+        let cur = class_of(raw)
+        let b = lower(raw)
+        m.text.push(b)
+        m.bonus.push(bonus_for(prev, cur))
+        prev = cur
+        let want = lower(pattern.byte(if pix < k { pix } else { k - 1 }))
+        if b == want {
+            if pix < k {
+                m.first.push(i)
+                pix += 1
+            }
+            last = i
+        }
+    }
+    if pix != k { return .None }
+    let f0 = m.first[0]
+    let width = last - f0 + 1
+    refill(mut m.h, width * k)
+    refill(mut m.c, width * k)
+
+    let p0 = lower(pattern.byte(0))
+    let gap = false
+    let left: i64 = 0
+    let best: i64 = 0
+    let best_at = f0
+    for j in f0..last + 1 {
+        let s: i64 = 0
+        if m.text[j] == p0 {
+            s = SCORE_MATCH + m.bonus[j] * 2
+            m.c[j - f0] = 1
+            gap = false
+            if k == 1 && s > best {
+                best = s
+                best_at = j
+            }
+        } else {
+            s = imax(left + (if gap { GAP_EXTENSION } else { GAP_START }), 0)
+            gap = true
+        }
+        m.h[j - f0] = s
+        left = s
+    }
+    if k == 1 { return .Some(Hit { score: best }) }
+
+    for i in 1..k {
+        let pc = lower(pattern.byte(i))
+        let row = i * width
+        gap = false
+        for j in m.first[i]..last + 1 {
+            let at = row + j - f0
+            let s1: i64 = 0
+            let s2 = m.h[at - 1] + (if gap { GAP_EXTENSION } else { GAP_START })
+            let run: i64 = 0
+            if m.text[j] == pc {
+                s1 = m.h[at - width - 1] + SCORE_MATCH
+                let b = m.bonus[j]
+                run = m.c[at - width - 1] + 1
+                if run > 1 {
+                    let head = m.bonus[j + 1 - run.to_u64()]
+                    if b >= BONUS_BOUNDARY && b > head {
+                        run = 1
+                    } else {
+                        b = imax(b, imax(BONUS_CONSECUTIVE, head))
+                    }
+                }
+                if s1 + b < s2 {
+                    s1 += m.bonus[j]
+                    run = 0
+                } else {
+                    s1 += b
+                }
+            }
+            m.c[at] = run
+            gap = s1 < s2
+            let s = imax(imax(s1, s2), 0)
+            if i == k - 1 && s > best {
+                best = s
+                best_at = j
+            }
+            m.h[at] = s
+        }
+    }
+    if best == 0 { return .Some(Hit {}) }
+    .Some(Hit { score: best, coherent: is_coherent(m, k, width, f0, best_at) })
+}
+
+/// False when the alignment spreads over several words while some run starts mid-word: a match
+/// nobody would recognize ("time" in "S[t]art [I]nput [Me]thod").
+fn is_coherent(m: Matcher, k: u64, width: u64, f0: u64, best_at: u64) -> bool {
+    let i = k - 1
+    let j = best_at
+    let prefer = true
+    let boundary = false
+    let mid_word = false
+    let next: Option<u64> = .None
+    loop {
+        let at = i * width + j - f0
+        let s = m.h[at]
+        let s1 = if i > 0 && j > f0 && j >= m.first[i] { m.h[at - width - 1] } else { 0 }
+        let s2 = if j > m.first[i] { m.h[at - 1] } else { 0 }
+        let row = i * width
+        if s > s1 && (s > s2 || (s == s2 && prefer)) {
+            if next is .Some(nx) {
+                if nx != j + 1 && m.bonus[nx] == 0 { mid_word = true }
+            }
+            next = .Some(j)
+            if i == 0 {
+                if m.bonus[j] == 0 { mid_word = true }
+                break
+            }
+            i -= 1
+        }
+        if m.bonus[j] > 0 { boundary = true }
+        let below = row + width + j - f0 + 1
+        prefer = m.c[row + j - f0] > 1 || (below < m.c.len() && m.c[below] > 0)
+        if j == f0 { break }
+        j -= 1
+    }
+    !boundary || !mid_word
+}
+
+/// Splits `text` into folded words, each with the best score it can reach.
+pub fn Query.new(mut m: Matcher, text: str) -> Query {
+    let words: Vec<Word> = []
+    let folded = fold(text)
+    for part in folded.split(" ") {
+        if part.is_empty() { continue }
+        let own = m.find(part, part)
+        words.push(Word { text: part.clone(), self_score: if own is .Some(h) { h.score } else { 0 } })
+    }
+    Query { words }
+}
+
+pub fn Query.is_empty(q: Query) -> bool { q.words.is_empty() }
+
+/// One searchable string and what a match in it is worth. `text` must be folded.
+pub struct Field { text: str, weight: f64 }
+
+pub fn Matcher.score(mut m: Matcher, q: Query, fields: [Field]) -> Score {
+    let total: i64 = 0
+    let self_total: i64 = 0
+    let worst: i64 = 100
+    for w in q.words {
+        if w.self_score <= 0 { return Score {} }
+        let weighted: i64 = 0
+        let raw: i64 = 0
+        for f in fields {
+            if m.find(f.text, w.text) is .Some(h) {
+                if h.coherent { raw = imax(raw, h.score) }
+                weighted = imax(weighted, (h.score.to_f64() * f.weight).to_i64())
+            }
+        }
+        if weighted == 0 { return Score {} }
+        let quality = raw * 100 / w.self_score
+        if quality < worst { worst = quality }
+        total += weighted
+        self_total += w.self_score
+    }
+    if self_total == 0 { return Score {} }
+    let score = total * 100 / self_total
+    Score { score: if score > 100 { 100 } else { score }, quality: worst }
+}
+
+/// How often and how recently something was used, in 0..=1. Times are unix seconds.
+pub fn frecency(visits: u64, last: u64, now: u64) -> f64 {
+    let sum = 5.0 * std.f64.ln(1.0 + visits.to_f64() * 0.1)
+    if last > 0 {
+        let age = if now > last { (now - last).to_f64() / 86400.0 } else { 0.0 }
+        sum += 10.0 * std.f64.exp(0.0 - age / 30.0)
+    }
+    if sum > 25.0 { 1.0 } else { sum / 25.0 }
+}
+
+fn one(q: str, text: str) -> Score {
+    let m = Matcher {}
+    let query = Query.new(mut m, q)
+    m.score(query, [Field { text: fold(text), weight: 1.0 }])
+}
+
+test "exact word is a perfect match" {
+    assert one("firefox", "Firefox") == Score { score: 100, quality: 100 }
+}
+
+test "missing letters do not match" {
+    assert one("xyz", "Firefox").score == 0
+}
+
+test "prefix beats a scattered match" {
+    assert one("term", "Terminal").score > one("term", "System Monitor").score
+}
+
+test "acronyms and abbreviations are accepted" {
+    assert one("sim", "Start Input Method").quality >= MIN_QUALITY
+    assert one("kbd", "Keyboard").quality < one("key", "Keyboard").quality
+}
+
+test "a match nobody would recognize is dropped" {
+    assert one("time", "Start Input Method").quality < MIN_QUALITY
+}
+
+test "every word has to match" {
+    assert one("system settings", "System Settings").quality == 100
+    assert one("system zebra", "System Settings").quality == 0
+}
+
+test "diacritics fold" {
+    assert one("cafe", "Café").quality == 100
+    assert one("café", "Cafe").quality == 100
+}
+
+test "frecency grows with use and fades with age" {
+    let now: u64 = 1_800_000_000
+    assert frecency(0, 0, now) == 0.0
+    assert frecency(10, now, now) > frecency(1, now, now)
+    assert frecency(5, now, now) > frecency(5, now - 5_000_000, now)
+    assert frecency(1_000_000, now, now) == 1.0
+}

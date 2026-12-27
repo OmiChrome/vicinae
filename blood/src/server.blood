@@ -1,0 +1,350 @@
+/// The resident process: owns the overlay window, answers the control socket and carries out
+/// what `vicinae.model` asks for.
+namespace vicinae.server
+
+const EVENTS: u64 = 32
+const SECOND: u64 = 1_000_000_000
+
+fn on(mut s: vicinae.view.Screen, move msg: vicinae.model.Msg, move cmds: ui.Cmds<vicinae.model.Msg>) -> ui.Cmds<vicinae.model.Msg> {
+    s.state.apply(move msg)
+    cmds
+}
+
+/// Runs `argv` in its own session, so it outlives the launcher.
+fn launch(argv: [str], cwd: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("setsid")
+    std.sys.arg(mut cmd, "-f")
+    for a in argv { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// Runs `argv` to its end and returns what it printed.
+fn call(argv: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..argv.len()] { std.sys.arg(mut cmd, a) }
+    cmd.stderr = .Null
+    cmd.timeout_ns = 5 * SECOND
+    std.sys.Process.run(cmd)?.stdout
+}
+
+fn terminal(path: str) -> Vec<str> needs { std.sys.Fs } {
+    for pair in [("konsole", "-e"), ("kitty", "--"), ("alacritty", "-e"), ("foot", "--"), ("gnome-terminal", "--"), ("xterm", "-e")] {
+        let (name, flag) = pair
+        if vicinae.desktop.find_program(name, path) is .Some(_) { return [name.clone(), flag.clone()] }
+    }
+    Vec.new()
+}
+
+/// When any `applications` folder last changed.
+fn apps_stamp(dirs: [str]) -> i64 needs { std.sys.Fs } {
+    let newest: i64 = 0
+    for d in dirs {
+        let at = (std.sys.Fs.stat(d) ?? { continue }).modified.ns
+        newest = std.num.max(newest, at)
+    }
+    newest
+}
+
+struct Server {
+    places: vicinae.files.Places
+    screen: vicinae.view.Screen
+    source: vicinae.icons.Source
+    app_dirs: Vec<str>
+    stamp: i64 = 0
+    visible: bool = false
+    quit: bool = false
+    /// Something the scene cannot know of changed, so the next frame must be drawn afresh.
+    dirty: bool = false
+    /// Whether the emoji font was looked for.
+    emoji: bool = false
+    /// The last focus request carried out.
+    focused: u64 = 0
+}
+
+fn Server.scan(mut sv: Server) needs { std.sys.Fs, std.sys.Env } {
+    sv.stamp = apps_stamp(sv.app_dirs)
+    let apps: Vec<vicinae.desktop.App> = []
+    for app in vicinae.desktop.load_all(sv.places.data, vicinae.desktop.Locale.read()) {
+        if app.try_exec.is_empty() || vicinae.desktop.find_program(app.try_exec, sv.places.path) is .Some(_) { apps.push(app.clone()) }
+    }
+    sv.screen.state.apps = move apps
+    sv.screen.state.index()
+    sv.screen.state.search()
+}
+
+fn Server.new() -> Server needs { std.sys.Host } {
+    let places = vicinae.files.Places.read()
+    let source = vicinae.icons.Source.open("${places.assets}/icons", vicinae.files.icon_theme(places), places.data, places.home, places.path)
+    let app_dirs: Vec<str> = []
+    for d in places.data { app_dirs.push("$d/applications") }
+    let sv = Server { screen: vicinae.view.Screen { state: vicinae.model.State {} }, source, app_dirs, places }
+    sv.screen.state.home = sv.places.home.clone()
+    sv.screen.state.terminal = terminal(sv.places.path)
+    sv.screen.state.list_h = vicinae.view.LIST_H
+    sv.screen.state.memory = vicinae.files.load_memory(sv.places)
+    let theme_dirs: Vec<str> = []
+    for d in sv.places.data { theme_dirs.push("$d/vicinae") }
+    theme_dirs.push(sv.places.assets.clone())
+    sv.screen.state.themes = vicinae.theme.load_all(theme_dirs)
+    sv.screen.state.palette = vicinae.theme.palette(sv.screen.state.themes, sv.screen.state.memory.theme)
+    sv.screen.state.glyphs = vicinae.files.load_glyphs(sv.places.assets)
+    let clips = std.sys.Fs.read_text("${sv.places.state}/clipboard.json") ?? ""
+    sv.screen.state.clips = std.json.decode<Vec<str>>(clips) ?? Vec.new()
+    sv.screen.state.now = std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64()
+    sv.scan()
+    sv
+}
+
+const MOST_IMAGES: u64 = 500
+
+/// Uploads the icons the next frame needs, at the display's own resolution.
+fn Server.icons(mut sv: Server, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let theme = sv.screen.state.memory.theme.clone()
+    let scale = std.f32.max(sh.pixel_size().w.to_f32() / (vicinae.view.WIDTH + vicinae.view.SHADOW * 2.0), 1.0)
+    if sv.screen.state.page is .Glyphs && !sv.emoji {
+        sv.emoji = true
+        sv.source.load_emoji()
+    }
+    if sv.screen.images.len() > MOST_IMAGES {
+        for id in sv.screen.images.values() { if !id.is_none() { sh.release_image(id) } }
+        sv.screen.images = Map.new()
+    }
+    for want in vicinae.view.wanted(sv.screen.state) {
+        let key = vicinae.view.icon_key(want.icon, want.size, theme)
+        if key.is_empty() || sv.screen.images.contains(key) { continue }
+        let px = std.f32.ceil(want.size.to_f32() * scale).to_u64()
+        let id = ui.ImageId.none()
+        if sv.source.render(want.icon, px, sv.screen.state.palette) is .Some(p) { id = sh.upload_image(p.rgba, p.w, p.h) }
+        sv.screen.images.insert(key, id)
+        sv.dirty = true
+    }
+}
+
+fn Server.show(mut sv: Server, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Host } {
+    if sv.visible { return }
+    sv.screen.state.now = std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64()
+    if apps_stamp(sv.app_dirs) != sv.stamp { sv.scan() }
+    if sv.screen.state.page is .Windows { sv.screen.state.effects.push(.ListWindows) }
+    sv.screen.state.focus += 1
+    sv.visible = true
+    sv.dirty = true
+    sh.set_visible(true)
+}
+
+fn Server.hide(mut sv: Server, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sv.visible { return }
+    sv.visible = false
+    sh.set_visible(false)
+}
+
+fn Server.toast(mut sv: Server, mut sh: ui.Window, text: str) needs { ui.WindowHost, std.sys.Host } {
+    sv.screen.state.toast = text.clone()
+    sv.screen.state.toast_bad = true
+    sv.show(mut sh)
+}
+
+/// Writes `text` to a state file whole, or not at all.
+fn Server.save(sv: Server, name: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.write_atomic("${sv.places.state}/$name", std.bytes.of_str(text))? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("vicinae: could not save $name: $kind")
+    }
+}
+
+fn Server.carry_out(mut sv: Server, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Host } {
+    let todo = std.mem.replace(mut sv.screen.state.effects, Vec.new())
+    for e in todo {
+        match e {
+            .Run { argv, cwd } => {
+                let ok = true
+                try { launch(argv, if cwd.is_empty() { sv.places.home } else { cwd })? } catch { _ => ok = false }
+                if !ok { sv.toast(mut sh, "Failed to start app") }
+            }
+            .Copy { text } => if !sh.clipboard_write(text) { sv.toast(mut sh, "Failed to copy to clipboard") }
+            .Call { argv, fail } => {
+                let ok = true
+                try { let _ = call(argv)? } catch { _ => ok = false }
+                if !ok { sv.toast(mut sh, fail) }
+            }
+            .Hide => sv.hide(mut sh)
+            .Save => sv.save("state.json", std.json.encode(sv.screen.state.memory))
+            .SaveClips => sv.save("clipboard.json", std.json.encode(sv.screen.state.clips))
+            .ListWindows => {
+                let reply = call(["busctl", "--user", "--json=short", "call", "org.kde.KWin", "/WindowsRunner", "org.kde.krunner1", "Match", "s", "window"]) ?? ""
+                sv.screen.state.windows = vicinae.files.parse_windows(reply)
+                if sv.screen.state.page is .Windows { sv.screen.state.search() }
+            }
+            .Rescan => {
+                let toast = sv.screen.state.toast.clone()
+                sv.scan()
+                sv.screen.state.toast = toast
+            }
+        }
+    }
+}
+
+/// Answers one request from the socket and returns the reply.
+fn Server.answer(mut sv: Server, mut sh: ui.Window, ask: str) -> str needs { ui.WindowHost, std.sys.Host } {
+    let cut = ask.find("\n") ?? ask.len()
+    match ask[0..cut] {
+        "toggle" => if sv.visible { sv.hide(mut sh) } else { sv.show(mut sh) }
+        "open" => sv.show(mut sh)
+        "close" => sv.hide(mut sh)
+        "quit" => sv.quit = true
+        "ping" => return "pong\n"
+        "clip" => if cut < ask.len() { sv.screen.state.clipped(ask[cut + 1..ask.len()].clone())
+            sv.dirty = true
+        }
+        _ => return "unknown request\n"
+    }
+    ""
+}
+
+/// The whole request: everything until the client stops sending.
+fn receive(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while got.len() < 4_000_000 { if std.sys.Net.recv(fd, mut got)? == 0 { break } }
+    std.text.from_utf8_lossy(got)
+}
+
+fn Server.serve(mut sv: Server, mut sh: ui.Window, listener: std.os.Fd) needs { ui.WindowHost, std.sys.Host } {
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(listener) ?? { return }
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        let ask = receive(fd) ?? ""
+        let reply = sv.answer(mut sh, ask)
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str(reply))
+        let _ = try std.sys.Net.close(move fd)
+    }
+}
+
+fn at_top(top: i32) -> ui.WaylandOptions { ui.WaylandOptions { layer: .Some(.Top), top: .Some(top), keyboard: .Exclusive } }
+
+/// A hidden overlay whose top edge sits a third of the way down the free height, as Vicinae's does.
+fn open_window() -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
+    let w = vicinae.view.WIDTH + vicinae.view.SHADOW * 2.0
+    let h = vicinae.view.HEIGHT + vicinae.view.SHADOW * 2.0
+    let mode = ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: ui.PanelFocus.Activating }
+    let sh = ui.Window.open_layer(w, h, "Vicinae", .Dark, mode, at_top(200))
+    if !sh.is_open() { return sh }
+    let .Some(d) = sh.window_display() else { return sh }
+    let top = std.f32.max((std.simd.f32x4.lane(d.frame, 3) - vicinae.view.HEIGHT) / 3.0 - vicinae.view.SHADOW, 0.0)
+    sh.close()
+    ui.Window.open_layer(w, h, "Vicinae", .Dark, mode, at_top(top.to_i32()))
+}
+
+fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+/// Milliseconds the loop may sleep.
+fn Server.nap(sv: Server, w: ui.Scene<vicinae.model.Msg>) -> u64 needs { std.sys.Clock } {
+    if !sv.visible { return 60_000 }
+    if w.wants_frame_now() { return 4 }
+    let now = now_ns()
+    // The model's clock only advances between polls, so keep it fresh while a double click may follow
+    // or the scrollbar has yet to go.
+    let last = std.num.max(sv.screen.state.clicked_ms, sv.screen.state.scrolled_ms)
+    let most: u64 = if now / 1_000_000 < last + 700 { 40 } else { 1000 }
+    let .Some(at) = w.next_deadline_ns() else { return most }
+    if at <= now { 1 } else { std.num.clamp((at - now) / 1_000_000, 1, most) }
+}
+
+fn Server.loop_until_quit(mut sv: Server, mut sh: ui.Window, listener: std.os.Fd) needs { ui.WindowHost, std.sys.Host } {
+    let w = ui.Scene.new<vicinae.model.Msg>(vicinae.view.WIDTH + vicinae.view.SHADOW * 2.0, vicinae.view.HEIGHT + vicinae.view.SHADOW * 2.0)
+    let ev = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let wake = sh.watch_fd(listener.borrow().raw_fd())
+    while !sv.quit {
+        let wait = sv.nap(w)
+        let clicked = sv.screen.state.clicked_ms
+        sv.screen.state.now_ms = now_ns() / 1_000_000
+        {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, EVENTS)
+            if !sh.poll_inputs_with(wait, mut into, mut w, mut sv.screen, ui.OutlineText {}, vicinae.view.draw, on) { break }
+        }
+        if sv.screen.state.clicked_ms != clicked && sv.screen.state.clicked_ms != 0 { sv.screen.state.clicked_ms = now_ns() / 1_000_000 }
+        sv.serve(mut sh, listener)
+        if wake is .Some(k) { let _ = k.rearm() }
+        while !sv.screen.state.effects.is_empty() {
+            sv.carry_out(mut sh)
+            sv.dirty = true
+        }
+        if !sv.visible { continue }
+        let bar = vicinae.view.bar_shows(sv.screen.state)
+        sv.screen.state.now_ms = now_ns() / 1_000_000
+        if bar != vicinae.view.bar_shows(sv.screen.state) { sv.dirty = true }
+        sv.icons(mut sh)
+        if sv.dirty { w.invalidate() }
+        sv.dirty = false
+        sv.frame(mut sh, mut w)
+        if sv.focused != sv.screen.state.focus {
+            sv.focused = sv.screen.state.focus
+            w.input_with(mut sv.screen, .Focus { id: vicinae.view.focus_id(sv.screen.state) }, vicinae.view.draw, on)
+            sv.frame(mut sh, mut w)
+        }
+    }
+    if move wake is .Some(k) {
+        let last = move k
+        last.close()
+    }
+}
+
+fn Server.frame(sv: Server, mut sh: ui.Window, mut w: ui.Scene<vicinae.model.Msg>) needs { ui.WindowHost } {
+    let kind = w.step_host_with(sv.screen, mut sh, vicinae.view.draw)
+    if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+}
+
+pub fn socket_path(p: vicinae.files.Places) -> str { "${p.run}/vicinae.sock" }
+
+/// Feeds copied text back through `vicinae clip`; it ends with this process.
+fn watch_clipboard(path: str) -> Option<std.sys.PipeChild> needs { std.sys.Fs, std.sys.Process } {
+    for tool in ["wl-paste", "setpriv"] { if vicinae.desktop.find_program(tool, path) is .None { return .None } }
+    let exe = std.sys.Process.self_path() ?? { return .None }
+    let cmd = std.sys.command("setpriv")
+    for a in ["--pdeathsig", "TERM", "wl-paste", "--type", "text", "--watch", exe, "clip"] { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try std.sys.spawn_stdin(cmd)
+}
+
+pub fn run() -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    let places = vicinae.files.Places.read()
+    let path = socket_path(places)
+    try { vicinae.files.make_dirs(places)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vicinae: could not create its folders: $kind")
+            return 1
+        }
+    }
+    if !(std.sys.Fs.exists("${places.assets}/glyphs.tsv") ?? false) {
+        std.sys.Stdio.eprintln("vicinae: no assets in ${places.assets}; run `make install`, or set VICINAE_ASSETS")
+        return 1
+    }
+    if vicinae.client.send(path, "ping") is .Some(_) {
+        std.sys.Stdio.eprintln("vicinae: already running")
+        return 1
+    }
+    let _ = try std.sys.Fs.remove(path)
+    let listener = try { std.sys.Unix.listen_with_mode(path, 16, 0o600u32)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vicinae: could not listen on $path: $kind")
+            return 1
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let code: u8 = 0
+    let sh = open_window()
+    if sh.is_open() {
+        let sv = Server.new()
+        let watcher = watch_clipboard(sv.places.path)
+        sv.loop_until_quit(mut sh, listener)
+        if move watcher is .Some(c) { std.sys.PipeChild.abort(move c) }
+        sh.close()
+    } else {
+        std.sys.Stdio.eprintln("vicinae: could not open a window; this needs a Wayland session, a Vulkan driver, and a build made with the packages in README.md")
+        code = 2
+    }
+    let _ = try std.sys.Net.close(move listener)
+    let _ = try std.sys.Fs.remove(path)
+    code
+}

@@ -1,0 +1,433 @@
+/// The calculator row: arithmetic, percentages, common functions and unit conversions.
+namespace vicinae.calc
+
+@derive(Eq, Show)
+pub struct Answer { question: str, question_unit: str, answer: str, answer_unit: str, plain: str }
+
+struct Parser { src: str, at: u64 = 0, ops: u64 = 0, bad: bool = false }
+
+@derive(Copy, Eq)
+enum Dim { Length, Mass, Time, Data, Volume, Area, Speed, Temp, Angle, Energy, Pressure }
+
+/// A unit: `x` of it is `x * scale + shift` in the base unit of `dim`.
+struct Unit { names: str, label: str, dim: Dim, scale: f64, shift: f64 = 0.0 }
+
+fn units() -> Vec<Unit> {
+    [
+        Unit { names: "mm millimeter millimeters", label: "Millimeters", dim: .Length, scale: 0.001 }
+        Unit { names: "cm centimeter centimeters", label: "Centimeters", dim: .Length, scale: 0.01 }
+        Unit { names: "m meter meters metre metres", label: "Meters", dim: .Length, scale: 1.0 }
+        Unit { names: "km kilometer kilometers kilometre kilometres", label: "Kilometers", dim: .Length, scale: 1000.0 }
+        Unit { names: "in inch inches", label: "Inches", dim: .Length, scale: 0.0254 }
+        Unit { names: "ft foot feet", label: "Feet", dim: .Length, scale: 0.3048 }
+        Unit { names: "yd yard yards", label: "Yards", dim: .Length, scale: 0.9144 }
+        Unit { names: "mi mile miles", label: "Miles", dim: .Length, scale: 1609.344 }
+        Unit { names: "nmi", label: "Nautical Miles", dim: .Length, scale: 1852.0 }
+        Unit { names: "mg milligram milligrams", label: "Milligrams", dim: .Mass, scale: 0.000001 }
+        Unit { names: "g gram grams", label: "Grams", dim: .Mass, scale: 0.001 }
+        Unit { names: "kg kilogram kilograms kilo kilos", label: "Kilograms", dim: .Mass, scale: 1.0 }
+        Unit { names: "t tonne tonnes", label: "Tonnes", dim: .Mass, scale: 1000.0 }
+        Unit { names: "oz ounce ounces", label: "Ounces", dim: .Mass, scale: 0.028349523125 }
+        Unit { names: "lb lbs pound pounds", label: "Pounds", dim: .Mass, scale: 0.45359237 }
+        Unit { names: "ms millisecond milliseconds", label: "Milliseconds", dim: .Time, scale: 0.001 }
+        Unit { names: "s sec second seconds", label: "Seconds", dim: .Time, scale: 1.0 }
+        Unit { names: "min minute minutes", label: "Minutes", dim: .Time, scale: 60.0 }
+        Unit { names: "h hr hour hours", label: "Hours", dim: .Time, scale: 3600.0 }
+        Unit { names: "d day days", label: "Days", dim: .Time, scale: 86400.0 }
+        Unit { names: "week weeks", label: "Weeks", dim: .Time, scale: 604800.0 }
+        Unit { names: "bit bits", label: "Bits", dim: .Data, scale: 0.125 }
+        Unit { names: "b byte bytes", label: "Bytes", dim: .Data, scale: 1.0 }
+        Unit { names: "kb", label: "Kilobytes", dim: .Data, scale: 1000.0 }
+        Unit { names: "mb", label: "Megabytes", dim: .Data, scale: 1000000.0 }
+        Unit { names: "gb", label: "Gigabytes", dim: .Data, scale: 1000000000.0 }
+        Unit { names: "tb", label: "Terabytes", dim: .Data, scale: 1000000000000.0 }
+        Unit { names: "kib", label: "Kibibytes", dim: .Data, scale: 1024.0 }
+        Unit { names: "mib", label: "Mebibytes", dim: .Data, scale: 1048576.0 }
+        Unit { names: "gib", label: "Gibibytes", dim: .Data, scale: 1073741824.0 }
+        Unit { names: "tib", label: "Tebibytes", dim: .Data, scale: 1099511627776.0 }
+        Unit { names: "ml milliliter milliliters", label: "Milliliters", dim: .Volume, scale: 0.001 }
+        Unit { names: "l liter liters litre litres", label: "Liters", dim: .Volume, scale: 1.0 }
+        Unit { names: "gal gallon gallons", label: "Gallons", dim: .Volume, scale: 3.785411784 }
+        Unit { names: "cup cups", label: "Cups", dim: .Volume, scale: 0.2365882365 }
+        Unit { names: "m2 sqm", label: "Square Meters", dim: .Area, scale: 1.0 }
+        Unit { names: "ha hectare hectares", label: "Hectares", dim: .Area, scale: 10000.0 }
+        Unit { names: "acre acres", label: "Acres", dim: .Area, scale: 4046.8564224 }
+        Unit { names: "ft2 sqft", label: "Square Feet", dim: .Area, scale: 0.09290304 }
+        Unit { names: "km/h kmh kph", label: "Kilometers per Hour", dim: .Speed, scale: 0.2777777777777778 }
+        Unit { names: "m/s", label: "Meters per Second", dim: .Speed, scale: 1.0 }
+        Unit { names: "mph", label: "Miles per Hour", dim: .Speed, scale: 0.44704 }
+        Unit { names: "c celsius °c", label: "Celsius", dim: .Temp, scale: 1.0 }
+        Unit { names: "f fahrenheit °f", label: "Fahrenheit", dim: .Temp, scale: 0.5555555555555556, shift: -17.77777777777778 }
+        Unit { names: "k kelvin", label: "Kelvin", dim: .Temp, scale: 1.0, shift: -273.15 }
+        Unit { names: "deg degree degrees", label: "Degrees", dim: .Angle, scale: 0.017453292519943295 }
+        Unit { names: "rad radian radians", label: "Radians", dim: .Angle, scale: 1.0 }
+        Unit { names: "j joule joules", label: "Joules", dim: .Energy, scale: 1.0 }
+        Unit { names: "kcal", label: "Kilocalories", dim: .Energy, scale: 4184.0 }
+        Unit { names: "kwh", label: "Kilowatt Hours", dim: .Energy, scale: 3600000.0 }
+        Unit { names: "bar", label: "Bar", dim: .Pressure, scale: 100000.0 }
+        Unit { names: "psi", label: "PSI", dim: .Pressure, scale: 6894.757293168 }
+    ]
+}
+
+fn unit_named(all: [Unit], name: str) -> Option<u64> {
+    for i in 0..all.len {
+        for n in all[i].names.split(" ") { if n == name { return .Some(i) } }
+    }
+    .None
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+fn Parser.skip(mut p: Parser) { while p.at < p.src.len() && p.src.byte(p.at) == ' ' { p.at += 1 } }
+
+fn Parser.peek(mut p: Parser) -> u8 {
+    p.skip()
+    if p.at < p.src.len() { p.src.byte(p.at) } else { 0 }
+}
+
+/// Takes `text` when it comes next.
+fn Parser.eat(mut p: Parser, text: str) -> bool {
+    p.skip()
+    let end = p.at + text.len()
+    if end > p.src.len() { return false }
+    for i in 0..text.len() { if p.src.byte(p.at + i) != text.byte(i) { return false } }
+    p.at = end
+    true
+}
+
+fn Parser.sum(mut p: Parser, depth: u64) -> f64 {
+    let x = p.product(depth)
+    loop {
+        let c = p.peek()
+        if c != '+' && c != '-' { return x }
+        p.at += 1
+        p.ops += 1
+        let start = p.at
+        let y = p.product(depth)
+        // `200 + 10%` means ten percent of 200.
+        if p.ended_in_percent(start) { y *= x }
+        if c == '+' { x += y } else { x -= y }
+    }
+}
+
+/// Whether the term from `start` was a lone percentage.
+fn Parser.ended_in_percent(p: Parser, start: u64) -> bool {
+    if p.at == 0 || p.src.byte(p.at - 1) != '%' { return false }
+    for i in start..p.at - 1 {
+        let b = p.src.byte(i)
+        if !is_digit(b) && b != '.' && b != ' ' { return false }
+    }
+    true
+}
+
+fn Parser.product(mut p: Parser, depth: u64) -> f64 {
+    let x = p.unary(depth)
+    loop {
+        let c = p.peek()
+        if p.eat("×") {
+            c = '*'
+        } else if p.eat("÷") {
+            c = '/'
+        } else if p.eat("mod ") {
+            c = '%'
+        } else if p.eat("of ") {
+            c = '*'
+        } else if c == '*' || c == '/' {
+            p.at += 1
+        } else if c == '(' {
+            c = '*'
+        } else {
+            return x
+        }
+        p.ops += 1
+        let y = p.unary(depth)
+        match c {
+            '*' => x *= y
+            '/' => x /= y
+            _ => x = x - y * std.f64.floor(x / y)
+        }
+    }
+}
+
+fn Parser.unary(mut p: Parser, depth: u64) -> f64 {
+    if depth > 64 {
+        p.bad = true
+        return 0.0
+    }
+    if p.eat("-") { return 0.0 - p.unary(depth + 1) }
+    if p.eat("+") { return p.unary(depth + 1) }
+    p.power(depth)
+}
+
+fn Parser.power(mut p: Parser, depth: u64) -> f64 {
+    let x = p.atom(depth)
+    loop {
+        if p.eat("%") {
+            x /= 100.0
+            p.ops += 1
+        } else if p.eat("!") {
+            x = factorial(x)
+            p.ops += 1
+        } else {
+            break
+        }
+    }
+    if p.eat("**") || p.eat("^") {
+        p.ops += 1
+        return std.f64.pow(x, p.unary(depth + 1))
+    }
+    x
+}
+
+fn factorial(x: f64) -> f64 {
+    if x < 0.0 || x > 170.0 || std.f64.floor(x) != x { return std.f64.NAN }
+    let out: f64 = 1.0
+    for i in 1..x.to_u64() + 1 { out *= i.to_f64() }
+    out
+}
+
+fn Parser.atom(mut p: Parser, depth: u64) -> f64 {
+    let c = p.peek()
+    if c == '(' {
+        p.at += 1
+        let x = p.sum(depth + 1)
+        if !p.eat(")") { p.bad = true }
+        return x
+    }
+    if is_digit(c) || c == '.' { return p.number() }
+    if is_alpha(c) {
+        let start = p.at
+        while p.at < p.src.len() && (is_alpha(p.src.byte(p.at)) || is_digit(p.src.byte(p.at))) { p.at += 1 }
+        let name = p.src[start..p.at].clone()
+        match name {
+            "pi" => {
+                p.ops += 1
+                return std.f64.PI
+            }
+            "e" => {
+                p.ops += 1
+                return 2.718281828459045
+            }
+            _ => ()
+        }
+        if p.peek() == '(' {
+            p.at += 1
+            let x = p.sum(depth + 1)
+            if !p.eat(")") { p.bad = true }
+            p.ops += 1
+            return p.call(name, x)
+        }
+    }
+    p.bad = true
+    0.0
+}
+
+fn Parser.call(mut p: Parser, name: str, x: f64) -> f64 {
+    match name {
+        "sqrt" => std.f64.sqrt(x)
+        "abs" => if x < 0.0 { 0.0 - x } else { x }
+        "floor" => std.f64.floor(x)
+        "ceil" => std.f64.ceil(x)
+        "round" => std.f64.floor(x + 0.5)
+        "sin" => std.f64.sin(x)
+        "cos" => std.f64.cos(x)
+        "tan" => std.f64.tan(x)
+        "ln" => std.f64.ln(x)
+        "log" => std.f64.ln(x) / std.f64.ln(10.0)
+        "log2" => std.f64.ln(x) / std.f64.ln(2.0)
+        "exp" => std.f64.exp(x)
+        _ => {
+            p.bad = true
+            0.0
+        }
+    }
+}
+
+fn Parser.number(mut p: Parser) -> f64 {
+    let src = p.src.clone()
+    if p.eat("0x") {
+        let v: u64 = 0
+        let from = p.at
+        while p.at < src.len() && p.at - from < 13 {
+            let b = src.byte(p.at)
+            let d = if is_digit(b) { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { break }
+            v = v * 16 + d.to_u64()
+            p.at += 1
+        }
+        p.ops += 1
+        if p.at == from { p.bad = true }
+        return v.to_f64()
+    }
+    let text = ""
+    while p.at < src.len() {
+        let b = src.byte(p.at)
+        if is_digit(b) || b == '.' {
+            text.push(src[p.at..p.at + 1])
+        } else if !(b == ',' || b == '_') {
+            break
+        }
+        p.at += 1
+    }
+    if p.at + 1 < src.len() && (src.byte(p.at) == 'e' || src.byte(p.at) == 'E') && is_digit(src.byte(p.at + 1)) {
+        let from = p.at
+        p.at += 1
+        while p.at < src.len() && is_digit(src.byte(p.at)) { p.at += 1 }
+        text.push(src[from..p.at])
+    }
+    std.num.parse_f64(text) ?? {
+        p.bad = true
+        0.0
+    }
+}
+
+/// `x` with up to `places` decimals, no trailing zeros, and thousands grouped when `group`.
+pub fn format(x: f64, places: u64, group: bool) -> str {
+    let neg = x < 0.0
+    let v = if neg { 0.0 - x } else { x }
+    if v >= 1000000000000000.0 { return "$x" }
+    let scale: f64 = 1.0
+    for _ in 0..places { scale *= 10.0 }
+    let whole = v.to_u64()
+    let frac = ((v - whole.to_f64()) * scale + 0.5).to_u64()
+    if frac >= scale.to_u64() {
+        whole += 1
+        frac = 0
+    }
+    // Too small to show in fixed point: keep the significant digits instead.
+    if whole == 0 && frac == 0 && v > 0.0 { return "$x" }
+    let digits = "$whole"
+    let out = if neg && (whole > 0 || frac > 0) { "-" } else { "" }
+    for i in 0..digits.len() {
+        if group && i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    if frac > 0 {
+        let tail = "$frac"
+        while tail.len() < places { tail = "0$tail" }
+        let end = tail.len()
+        while end > 0 && tail.byte(end - 1) == '0' { end -= 1 }
+        out.push(".")
+        out.push(tail[0..end])
+    }
+    out
+}
+
+/// The unit names in `10 km to miles`, and where the amount ends.
+fn conversion(text: str) -> Option<Answer> {
+    let cut: Option<(u64, u64)> = .None
+    for sep in [" to ", " in ", " as "] {
+        if (try text.find(sep)) is .Ok(at) { if cut is .None { cut = .Some((at, sep.len())) } }
+    }
+    let .Some(split) = cut else { return .None }
+    let (at, width) = split
+    let left = text[0..at].trim()
+    let want = lower(text[at + width..text.len()].trim())
+    let p = Parser { src: left.clone() }
+    let start = p.unit_start()
+    if start == 0 || start == left.len() { return .None }
+    let from_name = lower(left[start..left.len()].trim())
+    p.src = left[0..start].clone()
+    let x = p.sum(0)
+    if p.bad || p.peek() != 0 { return .None }
+    let all = units()
+    let from = unit_named(all, from_name)?
+    let to = unit_named(all, want)?
+    if all[from].dim != all[to].dim { return .None }
+    let y = (x * all[from].scale + all[from].shift - all[to].shift) / all[to].scale
+    if !std.f64.is_finite(y) { return .None }
+    .Some(Answer {
+        question: "${left[0..start].trim()} ${left[start..left.len()].trim()}"
+        question_unit: all[from].label.clone()
+        answer: "${format(y, 6, true)} ${text[at + width..text.len()].trim()}"
+        answer_unit: all[to].label.clone()
+        plain: format(y, 6, false)
+    })
+}
+
+/// Where the unit starts in `12.5 km`.
+fn Parser.unit_start(p: Parser) -> u64 {
+    let i = p.src.len()
+    while i > 0 {
+        let b = p.src.byte(i - 1)
+        if is_digit(b) && (i == p.src.len() || i < 2 || is_digit(p.src.byte(i - 2)) || p.src.byte(i - 2) == ' ') { break }
+        if b == ')' || b == '.' || b == '%' { break }
+        if b == ' ' && i < p.src.len() { return i }
+        i -= 1
+    }
+    i
+}
+
+fn lower(text: str) -> str {
+    let out = ""
+    for ch in text.chars() { std.text.push_scalar(mut out, if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }) }
+    out
+}
+
+/// Works out `text`. `.None` unless it is a whole expression that computes something; `force`
+/// (a leading `=`) also accepts a lone number.
+pub fn compute(text: str, force: bool) -> Option<Answer> {
+    let src = text.trim()
+    if src.is_empty() || src.len() > 512 { return .None }
+    if conversion(src) is .Some(a) { return .Some(move a) }
+    let p = Parser { src: src.clone() }
+    let x = p.sum(0)
+    if p.bad || p.peek() != 0 || (p.ops == 0 && !force) || !std.f64.is_finite(x) { return .None }
+    .Some(Answer {
+        question: src, question_unit: "Expression", answer: format(x, 10, true), answer_unit: "Result"
+        plain: format(x, 10, false)
+    })
+}
+
+fn eval(text: str) -> str { if compute(text, false) is .Some(a) { a.plain.clone() } else { "none" } }
+
+test "arithmetic follows precedence" {
+    assert eval("2+3*4") == "14"
+    assert eval("(2+3)*4") == "20"
+    assert eval("2^3^2") == "512"
+    assert eval("-2^2") == "-4"
+    assert eval("10/4") == "2.5"
+    assert eval("0.1+0.2") == "0.3"
+    assert eval("1,000 * 3") == "3000"
+    assert eval("2(3+4)") == "14"
+    assert eval("5!") == "120"
+}
+
+test "percentages" {
+    assert eval("20% of 50") == "10"
+    assert eval("200 + 10%") == "220"
+    assert eval("200 - 25%") == "150"
+}
+
+test "functions and constants" {
+    assert eval("sqrt(16)") == "4"
+    assert eval("round(pi)") == "3"
+    assert eval("0xff + 1") == "256"
+    assert eval("17 mod 5") == "2"
+}
+
+test "units convert" {
+    assert eval("10 km to m") == "10000"
+    assert eval("1 mi in km") == "1.609344"
+    assert eval("100 c to f") == "212"
+    assert eval("32f to c") == "0"
+    assert eval("1 gib to mib") == "1024"
+    assert eval("1 kg to km") == "none"
+    assert compute("10 km to miles", false) is .Some(_)
+}
+
+test "plain words and lone numbers are not sums" {
+    assert eval("firefox") == "none"
+    assert eval("42") == "none"
+    assert eval("1/0") == "none"
+    assert eval("2+") == "none"
+    assert eval("((") == "none"
+    assert compute("42", true) is .Some(_)
+}
+
+test "answers group thousands" {
+    let .Some(a) = compute("1234567*2", false) else { fail std.Malformed { at: 0 } }
+    assert a.answer == "2,469,134"
+    assert format(-0.5, 10, true) == "-0.5"
+}
