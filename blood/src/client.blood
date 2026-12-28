@@ -1,0 +1,28 @@
+/// The other end of the control socket: `vicinae toggle` and friends.
+namespace vicinae.client
+
+/// Sends one request and returns the reply, or nothing when no launcher is listening.
+pub fn send(path: str, ask: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    let fd = std.sys.Unix.connect(path) ?? { return .None }
+    let reply = std.bytes.Bytes.new()
+    let ok = true
+    try {
+        std.sys.Net.send(fd, std.bytes.of_str(ask))?
+        std.sys.Net.shutdown_write(fd)?
+        loop { if std.sys.Net.recv(fd, mut reply)? == 0 { break } }
+    } catch { _ => ok = false }
+    let _ = try std.sys.Net.close(move fd)
+    if ok { .Some(std.text.from_utf8_lossy(reply)) } else { .None }
+}
+
+/// Hands over text that `wl-paste --watch` puts on standard input, leaving out what the
+/// source marked as sensitive, such as a password manager's copies.
+pub fn clip(path: str) needs { std.sys.Host } {
+    if (std.sys.Env.var("CLIPBOARD_STATE") ?? "") != "data" { return }
+    let text = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut text) ?? { return }
+        if n == 0 || text.len() > 1_000_000 { break }
+    }
+    let _ = send(path, "clip\n${std.text.from_utf8_lossy(text)}")
+}

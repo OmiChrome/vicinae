@@ -1,0 +1,602 @@
+/// Draws `vicinae.model.State`. Sizes, spacing and colors follow the QML in `src/server/src/ui/qml`.
+namespace vicinae.view
+
+pub const WIDTH: f32 = 770.0
+pub const HEIGHT: f32 = 480.0
+/// Clear space around the launcher for its shadow.
+pub const SHADOW: f32 = 12.0
+const ROUND: f32 = 10.0
+const INSET: f32 = 4.0
+const SEARCH_H: f32 = 60.0
+const FOOTER_H: f32 = 40.0
+pub const LIST_H: f32 = 370.0
+
+// Qt's 10.5 pt at 96 dpi, and the sizes Vicinae scales from it.
+const REGULAR: f32 = 14.0
+const SMALL: f32 = 12.6
+const BADGE: f32 = 12.27
+const SEARCH: f32 = 16.8
+
+/// Icons already on the GPU, by `icon_key`.
+pub struct Screen { state: vicinae.model.State, images: Map<str, ui.ImageId> = Map.new() }
+
+pub fn icon_key(icon: vicinae.icons.Icon, size: u64, theme: str) -> str {
+    match icon {
+        .None => ""
+        .Glyph { name, ink } => "g/$name/$ink/$size/$theme"
+        .Tile { name, tint } => "t/$name/$tint/$size/$theme"
+        .System { name } => "s/$name/$size/$theme"
+        .Emoji { text } => "e/$text/$size"
+    }
+}
+
+/// The rows on screen: `first..end`, and where the first one starts.
+pub fn visible(s: vicinae.model.State) -> (u64, u64, f32) {
+    let y = vicinae.model.LIST_PAD - s.scroll
+    let first: u64 = 0
+    while first < s.rows.len() && y + s.row_h(first) <= 0.0 {
+        y += s.row_h(first)
+        first += 1
+    }
+    let end = first
+    let bottom = y
+    while end < s.rows.len() && bottom < s.list_h {
+        bottom += s.row_h(end)
+        end += 1
+    }
+    (first, end, y)
+}
+
+pub struct Wanted { icon: vicinae.icons.Icon, size: u64 }
+
+/// Every icon the next frame shows.
+pub fn wanted(s: vicinae.model.State) -> Vec<Wanted> {
+    let out: Vec<Wanted> = [
+        Wanted { icon: chrome("vicinae"), size: 20 }
+        Wanted { icon: .Glyph { name: "magnifying-glass", ink: .Muted }, size: 14 }
+    ]
+    if !(s.page is .Root) { out.push(Wanted { icon: chrome("chevron-left"), size: 22 }) }
+    if !s.toast.is_empty() { out.push(Wanted { icon: toast_icon(s), size: 16 }) }
+    let (first, end, _) = visible(s)
+    for i in first..end {
+        match s.rows[i] {
+            .Item { at } => out.push(Wanted { icon: s.shown[at].icon.clone(), size: 26 })
+            .Sum { .. } => out.push(Wanted { icon: chrome("arrow-right"), size: 20 })
+            .Cells { from, to } => for at in from..to { out.push(Wanted { icon: .Emoji { text: s.shown[at].title.clone() }, size: emoji_size(s) }) }
+            .Header { .. } => ()
+        }
+    }
+    if s.panel { for a in s.actions() { out.push(Wanted { icon: act_icon(a), size: 18 }) } }
+    out
+}
+
+/// Grid pictures leave 15% clear on each side.
+fn emoji_size(s: vicinae.model.State) -> u64 { (s.cell() * 0.7).to_u64() }
+
+fn chrome(name: str) -> vicinae.icons.Icon { .Glyph { name: name.clone(), ink: .Muted } }
+
+fn toast_icon(s: vicinae.model.State) -> vicinae.icons.Icon {
+    if s.toast_bad { .Glyph { name: "x-mark-circle", ink: .Danger } } else { .Glyph { name: "check-circle", ink: .Green } }
+}
+
+fn act_icon(a: vicinae.model.Act) -> vicinae.icons.Icon {
+    if a.danger { if a.icon is .Glyph { name, .. } { return .Glyph { name: name.clone(), ink: .Danger } } }
+    a.icon.clone()
+}
+
+fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+fn icon(mut v: ui.View<vicinae.model.Msg>, s: Screen, key: str, what: vicinae.icons.Icon, size: u64) {
+    if s.images.lookup(icon_key(what, size, s.state.memory.theme)) is .Some(id) {
+        v.image(key, ui.Size { w: size.to_f32(), h: size.to_f32() }, id)
+    } else {
+        v.spacer(key, .Fixed(size.to_f32()), .Fixed(size.to_f32()))
+    }
+}
+
+/// `text` cut to `width` with an ellipsis when it is longer.
+fn elide(mut v: ui.View<vicinae.model.Msg>, text: str, f: ui.Font, width: f32) -> str {
+    if v.measure_text(text, f) <= width { return text.clone() }
+    let lo: u64 = 0
+    let hi = std.num.min(text.len(), 400)
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let cut = text.floor_char_boundary(mid)
+        if v.measure_text("${text[0..cut]}…", f) <= width { lo = mid } else { hi = mid - 1 }
+    }
+    "${text[0..text.floor_char_boundary(lo)].trim()}…"
+}
+
+fn label(mut v: ui.View<vicinae.model.Msg>, key: str, text: str, f: ui.Font, ink: vicinae.theme.Paint) {
+    let style = v.style(ui.Style { font: f, color: .Some(ink.color()) })
+    v.text(key, text, style)
+}
+
+fn badge_box(mut v: ui.View<vicinae.model.Msg>, ink: vicinae.theme.Paint, base: vicinae.theme.Paint) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: 6.0, border_w: 1.0, bg: .Some(ink.fade(0.08).over(base).color()), border: .Some(ink.fade(0.14).over(base).color())
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+}
+
+/// A small outlined label, as unit names and aliases have.
+fn badge(mut v: ui.View<vicinae.model.Msg>, key: str, text: str, ink: vicinae.theme.Paint, base: vicinae.theme.Paint) {
+    let style = badge_box(mut v, ink, base)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), min_w: 20.0, align: .Center, justify: .Center, style }) { mut v =>
+        label(mut v, "t", text, font(BADGE, ui.FACE_MEDIUM), ink)
+    }
+}
+
+fn key_label(k: str) -> str {
+    match k {
+        "enter" => "↵"
+        "up" => "↑"
+        "down" => "↓"
+        "ctrl" => "Ctrl"
+        "alt" => "Alt"
+        "shift" => "⇧"
+        _ => k.clone()
+    }
+}
+
+fn keycaps(mut v: ui.View<vicinae.model.Msg>, keys: [str], ink: vicinae.theme.Paint, base: vicinae.theme.Paint) {
+    v.row("keys", ui.Box { w: .Hug, h: .Fixed(20.0), gap: 3.0, align: .Center }) { mut v =>
+        for i in 0..keys.len { badge(mut v, "k$i", key_label(keys[i]), ink, base) }
+    }
+}
+
+fn divider(mut v: ui.View<vicinae.model.Msg>, key: str, p: vicinae.theme.Palette) {
+    let style = v.style(ui.Style { bg: .Some(p.border.color()) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style })
+}
+
+fn send_typed(move change: ui.FieldChange) -> vicinae.model.Msg { .Typed { change } }
+
+fn send_filter(move change: ui.FieldChange) -> vicinae.model.Msg { .Filtered { change } }
+
+fn placeholder(s: vicinae.model.State) -> str {
+    match s.page {
+        .Root => "Search for anything..."
+        .Themes => "Search for a theme..."
+        .Glyphs => "Search for emojis and symbols..."
+        .Windows => "Search open window..."
+        .Clipboard => "Search clipboard history..."
+    }
+}
+
+/// The keys a focused text field would otherwise keep for itself.
+fn field_keys(mut v: ui.View<vicinae.model.Msg>, s: vicinae.model.State) {
+    let none = ui.Mods {}
+    let ctrl = ui.Mods { cmd: true }
+    v.on_key(.Up, none, .Move { by: -1 })
+    v.on_key(.Down, none, .Move { by: 1 })
+    v.on_key(.Char { ch: 'p' }, ctrl, .Move { by: -1 })
+    v.on_key(.Char { ch: 'n' }, ctrl, .Move { by: 1 })
+    v.on_key(.Char { ch: 'k' }, ctrl, .Move { by: -1 })
+    v.on_key(.Char { ch: 'j' }, ctrl, .Move { by: 1 })
+    v.on_key(.Up, ctrl, .Section { down: false })
+    v.on_key(.Down, ctrl, .Section { down: true })
+    v.on_key(.Enter, none, .Enter)
+    v.on_key(.Escape, none, .Escape)
+    v.on_key(.Escape, ui.Mods { shift: true }, .ToRoot)
+    v.on_key(.Char { ch: 'b' }, ctrl, .Panel)
+    let asking = s.ask is .Some(_)
+    if asking {
+        v.on_key(.Left, none, .AskSide { yes: false })
+        v.on_key(.Right, none, .AskSide { yes: true })
+        v.on_key(.Tab, none, .AskSide { yes: true })
+        return
+    }
+    if s.panel { return }
+    if s.page is .Glyphs {
+        v.on_key(.Left, none, .Side { by: -1 })
+        v.on_key(.Right, none, .Side { by: 1 })
+    }
+    if s.query.value.is_empty() && !(s.page is .Root) { v.on_key(.Backspace, none, .Back) }
+    let ctrl_shift = ui.Mods { cmd: true, shift: true }
+    for a in s.actions() {
+        let n = a.keys.len()
+        if n < 2 { continue }
+        let mods = if a.keys[1] == "shift" { ctrl_shift } else if a.keys[1] == "alt" { ui.Mods { cmd: true, opt: true } } else { ctrl }
+        let key: ui.KeyIn = match a.keys[n - 1] {
+            "up" => .Up
+            "down" => .Down
+            _ => {
+                let b = a.keys[n - 1].byte(0)
+                .Char { ch: (if b >= 'A' && b <= 'Z' { b + 32 } else { b }).to_u32() }
+            }
+        }
+        v.on_key(key, mods, .Shortcut { act: a.act })
+    }
+}
+
+fn search_bar(s: Screen, mut v: ui.View<vicinae.model.Msg>) {
+    let p = s.state.palette
+    v.row("search", ui.Box { h: .Fixed(SEARCH_H), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        if !(s.state.page is .Root) {
+            let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover_bg.color()) })
+            v.col("back", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style }) { mut v =>
+                icon(mut v, s, "i", chrome("chevron-left"), 22)
+            }
+            v.on_click(.Back)
+        }
+        let style = v.style(ui.Style {
+            font: font(SEARCH, 0), color: .Some((if s.state.query.value.is_empty() { p.placeholder } else { p.foreground }).color()), caret_ink: .Some(p.foreground.color())
+            bg: .Some(ui.Color.clear()), border_w: 0.0, pad: ui.Insets.xy(0.0, 4.0)
+        })
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed(36.0), style, font: .Some(font(SEARCH, 0)) }
+        v.text_field("q", placeholder(s.state), s.state.query, spec, send_typed)
+        if !s.state.panel { field_keys(mut v, s.state) }
+    }
+}
+
+fn item(s: Screen, mut v: ui.View<vicinae.model.Msg>, row: u64, at: u64) {
+    let p = s.state.palette
+    let on = at == s.state.selected
+    let theme_row = s.state.page is .Themes
+    let h = if theme_row { vicinae.model.THEME_H } else { vicinae.model.ROW_H }
+    let base = ui.Style { radius: ROUND, pad: ui.Insets.xy(12.0, 0.0) }
+    let style = if on {
+        v.style(ui.Style { bg: .Some(p.selection_bg.color()), ..base })
+    } else {
+        v.style(ui.Style { hover_bg: .Some(p.hover_bg.color()), ..base })
+    }
+    let title = s.state.shown[at].title.clone()
+    let subtitle = s.state.shown[at].subtitle.clone()
+    let accessory = s.state.shown[at].accessory.clone()
+    v.row_ix(row, ui.Box { h: .Fixed(h), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.row("hit", ui.Box { h: .Fixed(h), gap: 10.0, align: .Center, style }) { mut v =>
+            if !(s.state.shown[at].icon is .None) { icon(mut v, s, "i", s.state.shown[at].icon, 26) }
+            let small = font(SMALL, 0)
+            let side = if theme_row { 159.0 } else if accessory.is_empty() { 0.0 } else { v.measure_text(accessory, small) + 10.0 }
+            let room = s.state.width - 12.0 - 24.0 - 36.0 - side - 8.0
+            let ink = if on { p.selection_fg } else { p.foreground }
+            let ink2 = if on { p.selection_fg2.fade(0.8).over(p.selection_bg) } else { p.muted }
+            let f = font(REGULAR, 0)
+            if theme_row {
+                v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    let t = elide(mut v, title, f, room)
+                    label(mut v, "t", t, f, ink)
+                    let d = elide(mut v, subtitle, small, room)
+                    label(mut v, "s", d, small, ink2)
+                }
+            } else {
+                let sub_w = if subtitle.is_empty() { 0.0 } else { std.num.min(v.measure_text(subtitle, f) + 6.0, room * 0.5) }
+                v.row("text", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let t = elide(mut v, title, f, room - sub_w)
+                    label(mut v, "t", t, f, ink)
+                    if !subtitle.is_empty() {
+                        let left = room - v.measure_text(t, f) - 6.0
+                        let d = elide(mut v, subtitle, f, left)
+                        label(mut v, "s", d, f, ink2)
+                    }
+                }
+            }
+            if !accessory.is_empty() { label(mut v, "a", accessory, small, ink2) }
+            if theme_row { if s.state.shown[at].target is .Theme { id } { swatches(mut v, vicinae.theme.palette(s.state.themes, id), p) } }
+        }
+        v.on_click(.Pick { at })
+    }
+}
+
+fn swatches(mut v: ui.View<vicinae.model.Msg>, t: vicinae.theme.Palette, p: vicinae.theme.Palette) {
+    let inks = [t.red, t.blue, t.cyan, t.green, t.magenta, t.orange, t.foreground, t.muted]
+    v.row("colors", ui.Box { w: .Hug, h: .Fixed(16.0), gap: 3.0 }) { mut v =>
+        for i in 0..inks.len() {
+            let style = v.style(ui.Style { radius: 8.0, bg: .Some(inks[i].color()), border_w: 1.0, border: .Some(p.foreground.color()) })
+            v.rect("c$i", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style })
+        }
+    }
+}
+
+fn half(mut v: ui.View<vicinae.model.Msg>, key: str, text: str, unit: str, face: u8, ink: vicinae.theme.Paint, base: vicinae.theme.Paint) {
+    let f = font(REGULAR * 1.5, face)
+    v.col(key, ui.Box { w: .Fill, h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { mut v =>
+        let t = elide(mut v, text, f, 320.0)
+        label(mut v, "t", t, f, ink)
+        badge(mut v, "u", unit, ink, base)
+    }
+}
+
+fn sum(s: Screen, mut v: ui.View<vicinae.model.Msg>, row: u64, at: u64, a: vicinae.calc.Answer) {
+    let p = s.state.palette
+    let on = at == s.state.selected
+    let shape = ui.Style { radius: ROUND, pad: ui.Insets.xy(16.0, 0.0) }
+    let style = if on { v.style(ui.Style { bg: .Some(p.selection_bg.color()), ..shape }) } else { v.style(ui.Style { hover_bg: .Some(p.hover_bg.color()), ..shape }) }
+    let ink = if on { p.selection_fg } else { p.foreground }
+    let base = if on { p.selection_bg } else { p.background }
+    v.row_ix(row, ui.Box { h: .Fixed(vicinae.model.CALC_H), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.row("hit", ui.Box { h: .Fill, gap: 12.0, align: .Center, style }) { mut v =>
+            half(mut v, "q", a.question, a.question_unit, ui.FACE_MEDIUM, ink, base)
+            v.col("mid", ui.Box { w: .Fixed(20.0), h: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                let line = v.style(ui.Style { bg: .Some((if on { p.border } else { p.border.fade(0.0) }).color()) })
+                v.rect("up", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+                icon(mut v, s, "i", chrome("arrow-right"), 20)
+                v.rect("down", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+            }
+            half(mut v, "a", a.answer, a.answer_unit, ui.FACE_SEMIBOLD, ink, base)
+        }
+        v.on_click(.Pick { at })
+    }
+}
+
+fn cells(s: Screen, mut v: ui.View<vicinae.model.Msg>, row: u64, from: u64, to: u64) {
+    let p = s.state.palette
+    let side = s.state.cell()
+    v.row_ix(row, ui.Box { h: .Fixed(side + 10.0), gap: 10.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        for at in from..to {
+            let on = at == s.state.selected
+            let style = v.style(ui.Style {
+                radius: ROUND, bg: .Some(p.grid_bg.color()), border_w: 2.0
+                border: .Some((if on { p.grid_outline } else { p.grid_outline.fade(0.0) }).color())
+                hover_border: .Some(p.grid_outline.fade(if on { 1.0 } else { 0.5 }).color())
+            })
+            v.col_ix(at, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style }) { mut v =>
+                let picture: vicinae.icons.Icon = .Emoji { text: s.state.shown[at].title.clone() }
+                let id = s.images.lookup(icon_key(picture, emoji_size(s.state), s.state.memory.theme)) ?? ui.ImageId.none()
+                if id.is_none() {
+                    label(mut v, "g", s.state.shown[at].title, font(side * 0.42, 0), p.foreground)
+                } else {
+                    icon(mut v, s, "i", picture, emoji_size(s.state))
+                }
+            }
+            v.on_click(.Pick { at })
+        }
+    }
+}
+
+fn wheel(move e: ui.InputEvent) -> ui.Reply<vicinae.model.Msg> {
+    match e.kind {
+        .Wheel { dy, precise, .. } => .Send(.Wheel { dy: if precise { dy } else { dy * 3.0 } })
+        _ => .Pass
+    }
+}
+
+fn results(s: Screen, mut v: ui.View<vicinae.model.Msg>) {
+    let p = s.state.palette
+    if s.state.rows.is_empty() {
+        v.col("empty", ui.Box { w: .Fill, h: .Fixed(LIST_H), align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            label(mut v, "t", "No results", font(REGULAR, ui.FACE_MEDIUM), p.foreground)
+            label(mut v, "s", "Try refining your search", font(SMALL, 0), p.muted)
+        }
+        return
+    }
+    let (first, end, top) = visible(s.state)
+    let at = ui.ListAt { first, end, anchor: first, top, sticky: .None, count: s.state.rows.len() }
+    v.stack("list", ui.Box { w: .Fill, h: .Fixed(LIST_H) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fixed(LIST_H) }, at) { mut v =>
+            for i in first..end {
+                match s.state.rows[i] {
+                    .Header { text } => v.row_ix(i, ui.Box { h: .Fixed(vicinae.model.HEADER_H), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                        label(mut v, "t", text, font(SMALL, ui.FACE_SEMIBOLD), p.muted)
+                    }
+                    .Item { at: e } => item(s, mut v, i, e)
+                    .Sum { at: e, answer } => sum(s, mut v, i, e, answer)
+                    .Cells { from, to } => cells(s, mut v, i, from, to)
+                }
+            }
+        }
+        scrollbar(s, mut v)
+    }
+    v.on_input(wheel)
+}
+
+/// Whether the list moved recently enough to show its scrollbar.
+pub fn bar_shows(s: vicinae.model.State) -> bool { s.scrolled_ms != 0 && s.now_ms <= s.scrolled_ms + vicinae.model.SCROLLBAR_MS }
+
+fn scrollbar(s: Screen, mut v: ui.View<vicinae.model.Msg>) {
+    let all = s.state.content_h()
+    if all <= LIST_H || !bar_shows(s.state) { return }
+    let h = std.num.max(LIST_H * LIST_H / all, 24.0)
+    let y = (LIST_H - h) * s.state.scroll / (all - LIST_H)
+    let style = v.style(ui.Style { radius: 3.0, bg: .Some(s.state.palette.scrollbar.color()) })
+    let place = ui.Insets { left: 0.0, top: y, right: 2.0, bottom: 0.0 }
+    v.col("bar", ui.Box { w: .Fill, h: .Fill, align: .End, pad: place }) { mut v =>
+        v.rect("thumb", ui.Box { w: .Fixed(6.0), h: .Fixed(h), style })
+    }
+}
+
+fn footer_button(mut v: ui.View<vicinae.model.Msg>, key: str, text: str, keys: [str], strong: bool, open: bool, p: vicinae.theme.Palette, move msg: vicinae.model.Msg) {
+    let bg = if open { p.hover_bg.color() } else { ui.Color.clear() }
+    let style = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg: .Some(bg), hover_bg: .Some(p.hover_bg.color()) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style }) { mut v =>
+        label(mut v, "t", text, font(SMALL, 0), if strong { p.foreground } else { p.muted })
+        keycaps(mut v, keys, p.muted, if open { p.hover_bg } else { p.footer })
+    }
+    v.on_click(move msg)
+}
+
+fn page_title(s: vicinae.model.State) -> str {
+    match s.page {
+        .Root => ""
+        .Themes => "Set Theme"
+        .Glyphs => if s.selected < s.shown.len() { s.shown[s.selected].subtitle.clone() } else { "Search Emojis & Symbols" }
+        .Windows => "Switch Windows"
+        .Clipboard => "Clipboard History"
+    }
+}
+
+fn footer(s: Screen, mut v: ui.View<vicinae.model.Msg>) {
+    let p = s.state.palette
+    let r = ROUND - INSET
+    let style = v.style(ui.Style { bg: .Some(p.footer.color()), radii: .Some(ui.CornerRadii { tl: 0.0, tr: 0.0, br: r, bl: r }), pad: ui.Insets.xy(16.0, 0.0) })
+    v.row("footer", ui.Box { h: .Fixed(FOOTER_H), gap: 4.0, align: .Center, style }) { mut v =>
+        v.row("status", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            if !s.state.toast.is_empty() {
+                icon(mut v, s, "i", toast_icon(s.state), 16)
+                label(mut v, "t", s.state.toast, font(SMALL, 0), p.foreground)
+            } else {
+                icon(mut v, s, "i", chrome("vicinae"), 20)
+                let title = page_title(s.state)
+                if !title.is_empty() { label(mut v, "t", title, font(SMALL, 0), p.muted) }
+            }
+        }
+        let acts = s.state.actions()
+        if !acts.is_empty() {
+            footer_button(mut v, "main", acts[0].title, ["enter"], true, false, p, .Enter)
+            if acts.len() > 1 {
+                let line = v.style(ui.Style { bg: .Some((if s.state.panel { p.footer } else { p.muted.fade(0.35).over(p.footer) }).color()) })
+                v.rect("sep", ui.Box { w: .Fixed(1.0), h: .Fixed(12.0), style: line })
+                footer_button(mut v, "more", "Actions", ["ctrl", "B"], s.state.panel, s.state.panel, p, .Panel)
+            }
+        }
+    }
+}
+
+fn panel(s: Screen, mut v: ui.View<vicinae.model.Msg>) {
+    let p = s.state.palette
+    let acts = s.state.actions()
+    let left = s.state.panel_acts(acts)
+    let card = v.style(ui.Style {
+        overlay: true, radius: ROUND, bg: .Some(p.popover_bg.color()), border_w: 1.0, border: .Some(p.popover_border.color())
+        shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.35, clip_children: true
+    })
+    let most = (HEIGHT + SHADOW * 2.0) * 0.55
+    let title = if s.state.selected < s.state.shown.len() { s.state.shown[s.state.selected].title.clone() } else { "" }
+    let place = ui.Insets { left: 0.0, top: 0.0, right: 6.0 + INSET, bottom: FOOTER_H + 6.0 + INSET }
+    v.col("over", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: place }) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed(400.0), h: .Hug, style: card }) { mut v =>
+            // Rows that fit between the title and the filter, keeping the selected one in view.
+            let fit = ((most - 36.0 - 1.0 - 12.0 - 30.0) / 34.0).to_u64()
+            let from = if s.state.panel_at >= fit { s.state.panel_at + 1 - fit } else { 0 }
+            v.col("acts", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    let f = font(SMALL, ui.FACE_SEMIBOLD)
+                    let t = elide(mut v, title, f, 360.0)
+                    label(mut v, "t", t, f, p.muted)
+                }
+                if left.is_empty() {
+                    v.row("none", ui.Box { h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                        label(mut v, "t", "No matching actions", font(REGULAR, 0), p.muted)
+                    }
+                }
+                for i in from..std.num.min(from + fit, left.len()) {
+                    let at = left[i]
+                    if acts[at].section && i > from {
+                        v.col_at("gap", at, ui.Box { h: .Fixed(9.0), justify: .Center }) { mut v => divider(mut v, "d", p) }
+                    }
+                    action_row(s, mut v, acts[at], at, i == s.state.panel_at)
+                }
+            }
+            divider(mut v, "d", p)
+            v.row("filter", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                icon(mut v, s, "i", .Glyph { name: "magnifying-glass", ink: .Muted }, 14)
+                let style = v.style(ui.Style {
+                    font: font(REGULAR, 0), color: .Some((if s.state.panel_query.value.is_empty() { p.placeholder } else { p.foreground }).color()), caret_ink: .Some(p.foreground.color())
+                    bg: .Some(ui.Color.clear()), border_w: 0.0, pad: ui.Insets.xy(0.0, 4.0)
+                })
+                let spec = ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style, font: .Some(font(REGULAR, 0)) }
+                v.text_field("f", "Filter actions...", s.state.panel_query, spec, send_filter)
+                field_keys(mut v, s.state)
+            }
+        }
+    }
+}
+
+fn action_row(s: Screen, mut v: ui.View<vicinae.model.Msg>, a: vicinae.model.Act, at: u64, on: bool) {
+    let p = s.state.palette
+    let base = ui.Style { radius: ROUND, pad: ui.Insets.xy(10.0, 0.0) }
+    let style = if on { v.style(ui.Style { bg: .Some(p.selection_bg.color()), ..base }) } else { v.style(ui.Style { hover_bg: .Some(p.hover_bg.color()), ..base }) }
+    let ink = if a.danger { p.danger } else if on { p.selection_fg } else { p.foreground }
+    v.row_ix(at, ui.Box { h: .Fixed(32.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.row("hit", ui.Box { h: .Fill, gap: 10.0, align: .Center, style }) { mut v =>
+            icon(mut v, s, "i", act_icon(a), 18)
+            v.row("t", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                let t = elide(mut v, a.title, font(REGULAR, 0), 230.0)
+                label(mut v, "t", t, font(REGULAR, 0), ink)
+            }
+            if !a.keys.is_empty() { keycaps(mut v, a.keys, if on { p.selection_fg } else { p.foreground }, if on { p.selection_bg } else { p.popover_bg }) }
+        }
+        v.on_click(.PanelPick { at })
+    }
+}
+
+fn ask_button(mut v: ui.View<vicinae.model.Msg>, key: str, text: str, ink: vicinae.theme.Paint, fill: vicinae.theme.Paint, on: bool, yes: bool) {
+    let style = v.style(ui.Style {
+        radius: 6.0, bg: .Some(fill.color()), border_w: 1.0, border: .Some((if on { ink } else { ink.fade(0.0) }).color())
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, justify: .Center, style }) { mut v =>
+        label(mut v, "t", text, font(REGULAR, 0), ink)
+    }
+    v.on_click(.AskDone { yes })
+}
+
+fn alert(s: Screen, mut v: ui.View<vicinae.model.Msg>, a: vicinae.model.Ask) {
+    let p = s.state.palette
+    let dim = v.style(ui.Style { blocks_input: true, bg: .Some(p.background.fade(0.5).color()), radius: ROUND })
+    let card = v.style(ui.Style {
+        radius: ROUND, bg: .Some(p.popover_bg.color()), border_w: 1.0, border: .Some(p.popover_border.color())
+        shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.35, pad: ui.Insets.all(20.0)
+    })
+    v.col("dim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: dim }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(400.0), h: .Hug, gap: 15.0, align: .Center, style: card }) { mut v =>
+            label(mut v, "t", a.title, font(REGULAR + 2.7, ui.FACE_BOLD), p.foreground)
+            label(mut v, "m", a.message, font(REGULAR, 0), p.muted)
+            v.row("go", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                ask_button(mut v, "no", "Cancel", p.foreground, p.foreground.fade(0.08).over(p.popover_bg), !a.on_yes, false)
+                ask_button(mut v, "yes", a.confirm, p.danger, p.danger.fade(0.14).over(p.popover_bg), a.on_yes, true)
+            }
+        }
+    }
+}
+
+pub fn draw(s: Screen, mut v: ui.View<vicinae.model.Msg>) {
+    let p = s.state.palette
+    let outer = v.style(ui.Style {
+        radius: ROUND, bg: .Some(p.background.color()), border_w: 1.0, border: .Some(p.outer_border.color())
+        shadow_blur: SHADOW, shadow_dy: 0.0, shadow_alpha: 0.3
+    })
+    let frame = v.style(ui.Style { radius: ROUND - 1.0, border_w: 3.0, border: .Some(p.window_border.color()), pad: ui.Insets.all(3.0) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(SHADOW) }) { mut v =>
+        v.stack("window", ui.Box { w: .Fixed(WIDTH), h: .Fixed(HEIGHT), style: outer }) { mut v =>
+            v.col("edge", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(1.0) }) { mut v =>
+                v.col("body", ui.Box { w: .Fill, h: .Fill, style: frame }) { mut v =>
+                    search_bar(s, mut v)
+                    divider(mut v, "d1", p)
+                    results(s, mut v)
+                    divider(mut v, "d2", p)
+                    footer(s, mut v)
+                }
+            }
+            if s.state.panel { panel(s, mut v) }
+            if s.state.ask is .Some(a) { alert(s, mut v, a) }
+        }
+    }
+}
+
+/// The id of the field that should hold the keyboard.
+pub fn focus_id(s: vicinae.model.State) -> ui.Id {
+    let window = ui.key("root").child("window")
+    if s.panel { return window.child("over").child("panel").child("filter").child("f") }
+    window.child("edge").child("body").child("search").child("q")
+}
+
+fn test_on(mut s: Screen, move msg: vicinae.model.Msg, move cmds: ui.Cmds<vicinae.model.Msg>) -> ui.Cmds<vicinae.model.Msg> {
+    s.state.apply(move msg)
+    cmds
+}
+
+fn click(mut w: ui.Scene<vicinae.model.Msg>, mut sh: ui.Window, mut s: Screen, x: f32, y: f32) {
+    w.input_with(mut s, .Move { x, y }, draw, test_on)
+    w.input_with(mut s, .Down { x, y }, draw, test_on)
+    w.input_with(mut s, .Up { x, y }, draw, test_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+test "the mouse selects, scrolls and opens the panel" {
+    let s = Screen { state: vicinae.model.State { now_ms: 1000 } }
+    s.state.index()
+    s.state.search()
+    s.state.list_h = LIST_H
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.new<vicinae.model.Msg>(WIDTH + SHADOW * 2.0, HEIGHT + SHADOW * 2.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Third row: past the frame, search bar and header.
+    click(mut w, mut sh, mut s, 300.0, 16.0 + 61.0 + 36.0 + 38.0 * 2.5)
+    assert s.state.selected == 2
+    w.input_with(mut s, .Wheel { x: 300.0, y: 250.0, dy: 20.0 }, draw, test_on)
+    assert s.state.scroll > 0.0
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    click(mut w, mut sh, mut s, 720.0, 470.0)
+    assert s.state.panel
+}

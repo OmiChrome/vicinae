@@ -1,0 +1,13 @@
+[Unit]
+Description=Vicinae launcher (Blood port)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=@BIN@ server
+Restart=on-failure
+# Apps started from the launcher must survive it.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

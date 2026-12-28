@@ -1,0 +1,1257 @@
+/// What the launcher shows and how it reacts, free of windows and processes: `State.apply` turns a
+/// message into new state plus `Effect`s for `vicinae.server` to carry out.
+namespace vicinae.model
+
+pub const ROW_H: f32 = 38.0
+pub const HEADER_H: f32 = 30.0
+pub const CALC_H: f32 = 110.0
+pub const THEME_H: f32 = 60.0
+pub const SCROLLBAR_MS: u64 = 600
+const DOUBLE_CLICK_MS: u64 = 400
+pub const GRID_COLS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Page { Root, Themes, Glyphs, Windows, Clipboard }
+
+/// What an entry stands for.
+@derive(Eq, Show)
+pub enum Target {
+    App { ix: u64 }
+    Settings { ix: u64 }
+    Power { verb: str }
+    Open { page: Page }
+    Refresh
+    Trash
+    Sum { text: str }
+    Url { url: str }
+    Path { path: str }
+    Theme { id: str }
+    Glyph { ix: u64 }
+    Window { id: str }
+    Clip { ix: u64 }
+}
+
+pub struct Entry {
+    /// Vicinae's entrypoint id (`applications:firefox`); empty for things that are never ranked.
+    id: str
+    title: str
+    subtitle: str = ""
+    accessory: str = ""
+    icon: vicinae.icons.Icon = .None
+    target: Target
+    /// Folded search fields, title first.
+    fields: Vec<vicinae.fzf.Field> = Vec.new()
+    alias: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Do {
+    Main
+    AppAction { n: u64 }
+    Location
+    CopyId
+    CopyPath
+    CopyText
+    CloseWindow
+    Forget
+    ToggleFavorite
+    MoveUp
+    MoveDown
+    ResetRanking
+}
+
+pub struct Act {
+    title: str
+    icon: vicinae.icons.Icon
+    keys: Vec<str> = Vec.new()
+    act: Do
+    danger: bool = false
+    /// Starts a new section, drawn under a divider.
+    section: bool = false
+}
+
+/// Work outside the launcher, done in order after the message that asked for it.
+@derive(Eq, Show)
+pub enum Effect {
+    Run { argv: Vec<str>, cwd: str }
+    Copy { text: str }
+    /// Runs a command and reports `fail` when it does not succeed.
+    Call { argv: Vec<str>, fail: str }
+    Hide
+    Save
+    SaveClips
+    ListWindows
+    Rescan
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Visit { id: str, count: u64, last: u64 }
+
+/// What the launcher remembers between runs.
+@derive(Eq, Show, std.Json)
+pub struct Memory { theme: str, favorites: Vec<str>, visits: Vec<Visit> }
+
+pub struct Glyph { text: str, name: str, category: str, fields: Vec<vicinae.fzf.Field> }
+
+@derive(Eq, Show)
+pub struct OpenWindow { id: str, title: str, icon: str }
+
+pub enum Row {
+    Header { text: str }
+    /// One entry, by place in `State.shown`.
+    Item { at: u64 }
+    Sum { at: u64, answer: vicinae.calc.Answer }
+    /// Grid cells `from..to`.
+    Cells { from: u64, to: u64 }
+}
+
+@derive(Eq, Show)
+pub struct Ask { title: str, message: str, confirm: str, verb: str, on_yes: bool = false }
+
+pub enum Msg {
+    Typed { change: ui.FieldChange }
+    Filtered { change: ui.FieldChange }
+    Move { by: i64 }
+    /// Left and Right, which move only in a grid.
+    Side { by: i64 }
+    Section { down: bool }
+    Enter
+    Pick { at: u64 }
+    Back
+    Escape
+    ToRoot
+    Panel
+    PanelPick { at: u64 }
+    Shortcut { act: Do }
+    Wheel { dy: f32 }
+    Hover { at: u64 }
+    AskSide { yes: bool }
+    AskDone { yes: bool }
+}
+
+pub struct State {
+    /// Wall-clock seconds, for ranking.
+    now: u64 = 0
+    /// A steady clock, for telling double clicks.
+    now_ms: u64 = 0
+    clicked_ms: u64 = 0
+    /// When the list last moved; its scrollbar shows for a moment after.
+    scrolled_ms: u64 = 0
+    page: Page = .Root
+    memory: Memory = Memory { theme: "vicinae-dark", favorites: Vec.new(), visits: Vec.new() }
+    query: ui.TextField = ui.TextField {}
+    /// Everything root search looks through.
+    entries: Vec<Entry> = Vec.new()
+    apps: Vec<vicinae.desktop.App> = Vec.new()
+    themes: Vec<vicinae.theme.Theme> = Vec.new()
+    glyphs: Vec<Glyph> = Vec.new()
+    windows: Vec<OpenWindow> = Vec.new()
+    clips: Vec<str> = Vec.new()
+    terminal: Vec<str> = Vec.new()
+    home: str = ""
+    palette: vicinae.theme.Palette = vicinae.theme.Palette {}
+
+    /// The entries on screen, in order, and the rows they sit in.
+    shown: Vec<Entry> = Vec.new()
+    rows: Vec<Row> = Vec.new()
+    selected: u64 = 0
+    scroll: f32 = 0.0
+    list_h: f32 = 379.0
+    width: f32 = 762.0
+
+    panel: bool = false
+    panel_query: ui.TextField = ui.TextField {}
+    panel_at: u64 = 0
+    ask: Option<Ask> = .None
+    toast: str = ""
+    toast_bad: bool = false
+    /// Bumped whenever the search field must take focus again.
+    focus: u64 = 0
+    effects: Vec<Effect> = Vec.new()
+    matcher: vicinae.fzf.Matcher = vicinae.fzf.Matcher {}
+}
+
+fn field(text: str, weight: f64) -> vicinae.fzf.Field {
+    vicinae.fzf.Field { text: vicinae.fzf.fold(text), weight }
+}
+
+fn strip_desktop(id: str) -> str {
+    if id.ends_with(".desktop") { id[0..id.len() - 8].clone() } else { id.clone() }
+}
+
+fn command(id: str, title: str, group: str, glyph: str, tint: vicinae.icons.Tint, words: [str], move target: Target) -> Entry {
+    let fields: Vec<vicinae.fzf.Field> = [field(title, 1.0), field(group, 0.5)]
+    for w in words { fields.push(field(w, 0.6)) }
+    Entry {
+        id: id.clone(), title: title.clone(), subtitle: group.clone(), accessory: "Command"
+        icon: .Tile { name: glyph.clone(), tint }, target, fields
+    }
+}
+
+fn commands() -> Vec<Entry> {
+    let power = "Power Management"
+    [
+        command("power:lock", "Lock Session", power, "lock", .Accent, ["lock"], .Power { verb: "lock" })
+        command("power:hibernate", "Hibernate System", power, "hard-drive", .Accent, ["disk", "suspend"], .Power { verb: "hibernate" })
+        command("power:reboot", "Reboot System", power, "rotate-anti-clockwise", .Accent, ["restart"], .Power { verb: "reboot" })
+        command("power:soft-reboot", "Soft Reboot System", power, "rotate-anti-clockwise", .Cyan, ["restart"], .Power { verb: "soft-reboot" })
+        command("power:power-off", "Power Off System", power, "power", .Red, ["shutdown"], .Power { verb: "power-off" })
+        command("power:suspend", "Suspend System", power, "pause", .Accent, ["suspend"], .Power { verb: "suspend" })
+        command("power:sleep", "Put System to Sleep", power, "moon", .Accent, [], .Power { verb: "sleep" })
+        command("power:logout", "Log Out", power, "logout", .Red, ["logout"], .Power { verb: "logout" })
+        command("theme:set", "Set Theme", "Theme", "brush", .Purple, [], .Open { page: .Themes })
+        command("core:search-emojis", "Search Emojis & Symbols", "Vicinae", "emoji", .Accent, [], .Open { page: .Glyphs })
+        command("core:refresh-apps", "Refresh Apps", "Vicinae", "redo", .Accent, [], .Refresh)
+        command("clipboard:history", "Clipboard History", "Clipboard", "copy-clipboard", .Red, [], .Open { page: .Clipboard })
+        command("wm:switch-windows", "Switch Windows", "Window Management", "app-window-list", .Blue, [], .Open { page: .Windows })
+        command("system:open-trash", "Open Trash", "System", "trash", .Accent, [], .Trash)
+    ]
+}
+
+/// Desktop categories in the order Vicinae names an app by.
+fn category_of(app: vicinae.desktop.App) -> str {
+    let names = [
+        ("Game", "Game"), ("Development", "Development"), ("Graphics", "Graphics"), ("AudioVideo", "Multimedia")
+        ("Audio", "Multimedia"), ("Video", "Multimedia"), ("Office", "Office"), ("Education", "Education")
+        ("Science", "Science"), ("Network", "Internet"), ("Settings", "Settings"), ("System", "System"), ("Utility", "Utility")
+    ]
+    for pair in names {
+        let (key, label) = pair
+        if app.categories.contains(key) { return label.clone() }
+    }
+    "Application"
+}
+
+/// Rebuilds the root index from `apps`.
+pub fn State.index(mut s: State) {
+    s.entries = commands()
+    for i in 0..s.apps.len() {
+        let is_kcm = s.apps[i].id.starts_with("kcm_")
+        if !is_kcm && !s.apps[i].shown { continue }
+        let name = s.apps[i].name.clone()
+        let fields: Vec<vicinae.fzf.Field> = [field(name, 1.0)]
+        if s.apps[i].plain_name != name { fields.push(field(s.apps[i].plain_name, 1.0)) }
+        for k in s.apps[i].keywords { fields.push(field(k, 0.6)) }
+        let short = strip_desktop(s.apps[i].id)
+        s.entries.push(Entry {
+            id: if is_kcm { "kde-settings:$short" } else { "applications:$short" }
+            title: name
+            accessory: if is_kcm { "KDE Settings" } else { category_of(s.apps[i]) }
+            icon: .System { name: s.apps[i].icon.clone() }
+            target: if is_kcm { .Settings { ix: i } } else { .App { ix: i } }
+            fields
+        })
+    }
+}
+
+fn copy_entry(e: Entry) -> Entry {
+    Entry {
+        id: e.id.clone(), title: e.title.clone(), subtitle: e.subtitle.clone(), accessory: e.accessory.clone()
+        icon: e.icon.clone(), target: e.target.clone(), alias: e.alias.clone()
+    }
+}
+
+fn State.frecency(s: State, id: str) -> f64 {
+    for v in s.memory.visits { if v.id == id { return vicinae.fzf.frecency(v.count, v.last, s.now) } }
+    0.0
+}
+
+@derive(Copy)
+struct Rank { at: u64, score: f64 }
+
+fn by_score(mut ranks: Vec<Rank>) {
+    ranks.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.at < b.at { .Less } else { .Greater }
+    }
+}
+
+fn is_url(text: str) -> bool {
+    if text.contains(" ") { return false }
+    if text.starts_with("https://") || text.starts_with("http://") { return text.len() > 8 }
+    // A bare host: labels with a dot between, ending in letters.
+    let host = text.split("/")[0].clone()
+    let parts = host.split(".")
+    let n = parts.len()
+    if n < 2 { return false }
+    for p in parts { if p.is_empty() { return false } }
+    let tail = parts[n - 1].clone()
+    if tail.len() < 2 { return false }
+    for i in 0..tail.len() { if tail.byte(i) < 'a' || tail.byte(i) > 'z' { return false } }
+    let known: Vec<str> = ["com", "org", "net", "io", "dev", "app", "edu", "gov", "co", "me", "ai", "in", "uk", "de", "fr", "eu", "info", "xyz"]
+    known.contains(tail)
+}
+
+fn State.header(mut s: State, move text: str) { s.rows.push(.Header { text }) }
+
+fn State.push(mut s: State, move e: Entry) {
+    s.rows.push(.Item { at: s.shown.len() })
+    s.shown.push(move e)
+}
+
+fn State.push_grid(mut s: State, move cells: Vec<Entry>) {
+    let from = s.shown.len()
+    for c in move cells { s.shown.push(move c) }
+    let at = from
+    while at < s.shown.len() {
+        let to = std.num.min(at + GRID_COLS, s.shown.len())
+        s.rows.push(.Cells { from: at, to })
+        at = to
+    }
+}
+
+/// Fills `shown` and `rows` for the page and query, selecting the first result.
+pub fn State.search(mut s: State) {
+    s.shown.clear()
+    s.rows.clear()
+    s.selected = 0
+    s.scroll = 0.0
+    let text = s.query.value.clone()
+    match s.page {
+        .Root => s.search_root(text)
+        .Themes => s.search_themes(text)
+        .Glyphs => s.search_glyphs(text)
+        .Windows => s.search_windows(text)
+        .Clipboard => s.search_clips(text)
+    }
+}
+
+fn State.search_root(mut s: State, text: str) {
+    let bare = text.trim()
+    if bare.is_empty() {
+        let favs: Vec<Entry> = []
+        for id in s.memory.favorites {
+            for e in s.entries { if e.id == id { favs.push(copy_entry(e)) } }
+        }
+        if !favs.is_empty() {
+            s.header("Favorites")
+            for e in move favs { s.push(move e) }
+        }
+        let ranks: Vec<Rank> = []
+        for i in 0..s.entries.len() {
+            if !s.memory.favorites.contains(s.entries[i].id) {
+                ranks.push(Rank { at: i, score: s.frecency(s.entries[i].id) })
+            }
+        }
+        by_score(mut ranks)
+        if !ranks.is_empty() { s.header("Suggestions") }
+        for r in ranks {
+            let e = copy_entry(s.entries[r.at])
+            s.push(move e)
+        }
+        return
+    }
+    if is_url(bare) {
+        let url = if bare.starts_with("http") { bare.clone() } else { "https://$bare" }
+        s.header("Link")
+        s.push(Entry {
+            id: "", title: bare.clone(), accessory: "Open in browser", target: .Url { url }
+            icon: .Tile { name: "link", tint: .Accent }
+        })
+    }
+    let query = vicinae.fzf.Query.new(mut s.matcher, bare)
+    let ranks: Vec<Rank> = []
+    for i in 0..s.entries.len() {
+        let hit = s.matcher.score(query, s.entries[i].fields)
+        if hit.quality < vicinae.fzf.MIN_QUALITY || hit.score == 0 { continue }
+        ranks.push(Rank { at: i, score: hit.score.to_f64() + vicinae.fzf.FRECENCY_WEIGHT * s.frecency(s.entries[i].id) })
+    }
+    by_score(mut ranks)
+    let forced = bare.starts_with("=")
+    let sum_text = if forced { bare[1..bare.len()].clone() } else { bare.clone() }
+    if (forced || ranks.is_empty()) && (forced || bare.len() >= 3) {
+        if vicinae.calc.compute(sum_text, forced) is .Some(answer) {
+            s.header("Calculator")
+            s.rows.push(.Sum { at: s.shown.len(), answer: answer.clone() })
+            s.shown.push(Entry { id: "", title: answer.answer.clone(), target: .Sum { text: answer.plain.clone() } })
+        }
+    }
+    if !ranks.is_empty() { s.header("Results (${ranks.len()})") }
+    for r in ranks {
+        let e = copy_entry(s.entries[r.at])
+        s.push(move e)
+    }
+}
+
+/// Entries of `all` that match `text`, best first; all of them, in order, when it is empty.
+fn State.pick(mut s: State, move all: Vec<Entry>, text: str) -> Vec<Entry> {
+    let query = vicinae.fzf.Query.new(mut s.matcher, text)
+    if query.is_empty() { return move all }
+    let ranks: Vec<Rank> = []
+    for i in 0..all.len() {
+        let hit = s.matcher.score(query, all[i].fields)
+        if hit.quality >= vicinae.fzf.MIN_QUALITY { ranks.push(Rank { at: i, score: hit.score.to_f64() }) }
+    }
+    by_score(mut ranks)
+    let out: Vec<Entry> = []
+    for r in ranks { out.push(copy_entry(all[r.at])) }
+    out
+}
+
+fn State.search_themes(mut s: State, text: str) {
+    let current: Vec<Entry> = []
+    let rest: Vec<Entry> = []
+    for t in s.themes {
+        let e = Entry {
+            id: "", title: t.name.clone(), subtitle: t.description.clone(), target: .Theme { id: t.id.clone() }
+            icon: .Glyph { name: "vicinae", ink: .Foreground }, fields: [field(t.name, 1.0), field(t.description, 0.5)]
+        }
+        if t.id == s.memory.theme { current.push(move e) } else { rest.push(move e) }
+    }
+    let first = s.pick(move current, text)
+    let others = s.pick(move rest, text)
+    if !first.is_empty() { s.header("Current Theme") }
+    for e in move first { s.push(move e) }
+    if !others.is_empty() { s.header("Available Themes") }
+    for e in move others { s.push(move e) }
+}
+
+fn State.glyph_entry(s: State, ix: u64) -> Entry {
+    Entry { id: "", title: s.glyphs[ix].text.clone(), subtitle: s.glyphs[ix].name.clone(), target: .Glyph { ix } }
+}
+
+fn State.search_glyphs(mut s: State, text: str) {
+    let query = vicinae.fzf.Query.new(mut s.matcher, text)
+    if query.is_empty() {
+        let i: u64 = 0
+        while i < s.glyphs.len() {
+            let category = s.glyphs[i].category.clone()
+            let cells: Vec<Entry> = []
+            while i < s.glyphs.len() && s.glyphs[i].category == category {
+                cells.push(s.glyph_entry(i))
+                i += 1
+            }
+            s.header(move category)
+            s.push_grid(move cells)
+        }
+        return
+    }
+    let ranks: Vec<Rank> = []
+    for i in 0..s.glyphs.len() {
+        let hit = s.matcher.score(query, s.glyphs[i].fields)
+        if hit.quality >= vicinae.fzf.MIN_QUALITY { ranks.push(Rank { at: i, score: hit.score.to_f64() }) }
+    }
+    by_score(mut ranks)
+    let cells: Vec<Entry> = []
+    for r in ranks { cells.push(s.glyph_entry(r.at)) }
+    if cells.is_empty() { return }
+    s.header("Results")
+    s.push_grid(move cells)
+}
+
+fn State.search_windows(mut s: State, text: str) {
+    let all: Vec<Entry> = []
+    for w in s.windows {
+        all.push(Entry {
+            id: "", title: w.title.clone(), target: .Window { id: w.id.clone() }, icon: .System { name: w.icon.clone() }
+            fields: [field(w.title, 1.0), field(w.icon, 0.5)]
+        })
+    }
+    let found = s.pick(move all, text)
+    if found.is_empty() { return }
+    s.header("Open Windows")
+    for e in move found { s.push(move e) }
+}
+
+fn one_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for ch in text.chars() {
+        if ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r' {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap { out.push(" ") }
+        gap = false
+        std.text.push_scalar(mut out, ch)
+        if out.len() > 200 { break }
+    }
+    out
+}
+
+fn State.search_clips(mut s: State, text: str) {
+    let all: Vec<Entry> = []
+    for i in 0..s.clips.len() {
+        let line = one_line(s.clips[i])
+        let link = is_url(line)
+        all.push(Entry {
+            id: "", title: line, accessory: if link { "Link" } else { "Text" }, target: .Clip { ix: i }
+            icon: .Glyph { name: if link { "link" } else { "text" }, ink: .Muted }, fields: [field(line, 1.0)]
+        })
+    }
+    let found = s.pick(move all, text)
+    if found.is_empty() { return }
+    s.header("History")
+    for e in move found { s.push(move e) }
+}
+
+pub fn State.cell(s: State) -> f32 { std.f32.floor((s.width - 32.0 - 10.0 * (GRID_COLS - 1).to_f32()) / GRID_COLS.to_f32()) }
+
+pub fn State.row_h(s: State, i: u64) -> f32 {
+    match s.rows[i] {
+        .Header { .. } => HEADER_H
+        .Item { .. } => if s.page is .Themes { THEME_H } else { ROW_H }
+        .Sum { .. } => CALC_H
+        .Cells { .. } => s.cell() + 10.0
+    }
+}
+
+/// The row that shows entry `at`.
+fn State.row_of(s: State, at: u64) -> u64 {
+    for i in 0..s.rows.len() {
+        match s.rows[i] {
+            .Header { .. } => ()
+            .Item { at: x } => if x == at { return i }
+            .Sum { at: x, .. } => if x == at { return i }
+            .Cells { from, to } => if at >= from && at < to { return i }
+        }
+    }
+    0
+}
+
+pub const LIST_PAD: f32 = 6.0
+
+pub fn State.content_h(s: State) -> f32 {
+    let h: f32 = LIST_PAD * 2.0
+    for i in 0..s.rows.len() { h += s.row_h(i) }
+    h
+}
+
+fn State.clamp_scroll(mut s: State) {
+    let most = std.num.max(s.content_h() - s.list_h, 0.0)
+    s.scroll = std.num.clamp(s.scroll, 0.0, most)
+    s.scrolled_ms = s.now_ms
+}
+
+/// Scrolls just enough to show the selection, and the header above it when it is the first.
+fn State.reveal(mut s: State) {
+    if s.rows.is_empty() { return }
+    let before = s.scroll
+    let row = s.row_of(s.selected)
+    let top: f32 = LIST_PAD
+    for i in 0..row { top += s.row_h(i) }
+    let bottom = top + s.row_h(row)
+    if row > 0 && s.rows[row - 1] is .Header { top -= HEADER_H }
+    if row <= 1 { top = 0.0 }
+    if top < s.scroll { s.scroll = top }
+    if bottom + LIST_PAD > s.scroll + s.list_h { s.scroll = bottom + LIST_PAD - s.list_h }
+    if s.scroll != before { s.clamp_scroll() }
+}
+
+/// Up and Down: by an entry in lists, by a row in grids, wrapping at the ends.
+fn State.step(mut s: State, by: i64) {
+    let n = s.shown.len()
+    if n == 0 { return }
+    let row = s.row_of(s.selected)
+    if s.rows[row] is .Cells { from, .. } {
+        let col = s.selected - from
+        let i = row
+        loop {
+            if by < 0 && i == 0 {
+                i = s.rows.len() - 1
+            } else if by > 0 && i + 1 >= s.rows.len() {
+                i = 0
+            } else {
+                i = if by < 0 { i - 1 } else { i + 1 }
+            }
+            if s.rows[i] is .Cells { from: a, to: b } {
+                s.selected = std.num.min(a + col, b - 1)
+                break
+            }
+        }
+    } else if by < 0 {
+        s.selected = if s.selected == 0 { n - 1 } else { s.selected - 1 }
+    } else {
+        s.selected = if s.selected + 1 >= n { 0 } else { s.selected + 1 }
+    }
+    s.reveal()
+}
+
+/// Jumps to the first entry of the next or previous section.
+fn State.jump(mut s: State, down: bool) {
+    let starts: Vec<u64> = []
+    for i in 1..s.rows.len() {
+        if !(s.rows[i - 1] is .Header) { continue }
+        match s.rows[i] {
+            .Item { at } => starts.push(at)
+            .Sum { at, .. } => starts.push(at)
+            .Cells { from, .. } => starts.push(from)
+            .Header { .. } => ()
+        }
+    }
+    let to = s.selected
+    for at in starts {
+        if down && at > s.selected {
+            to = at
+            break
+        }
+        if !down && at < s.selected { to = at }
+    }
+    s.selected = to
+    s.reveal()
+}
+
+fn glyph(name: str) -> vicinae.icons.Icon { .Glyph { name: name.clone(), ink: .Foreground } }
+
+/// The actions of the selected entry, the first of which Enter runs.
+pub fn State.actions(s: State) -> Vec<Act> {
+    let out: Vec<Act> = []
+    if s.selected >= s.shown.len() { return out }
+    let id = s.shown[s.selected].id.clone()
+    let enter: Vec<str> = ["enter"]
+    match s.shown[s.selected].target {
+        .App { ix } => {
+            out.push(Act { title: "Open Application", icon: .System { name: s.apps[ix].icon.clone() }, keys: enter.clone(), act: .Main })
+            for i in 0..s.apps[ix].actions.len() {
+                out.push(Act {
+                    title: s.apps[ix].actions[i].name.clone(), icon: .System { name: s.apps[ix].icon.clone() }
+                    keys: if i < 9 { ["ctrl", "alt", "${i + 1}"] } else { [] }, act: .AppAction { n: i }
+                })
+            }
+            out.push(Act { title: "Open Location", icon: glyph("folder"), keys: ["ctrl", "O"], act: .Location, section: true })
+            out.push(Act { title: "Copy App ID", icon: glyph("copy-clipboard"), act: .CopyId })
+            out.push(Act { title: "Copy App Location", icon: glyph("copy-clipboard"), act: .CopyPath })
+        }
+        .Settings { ix } => {
+            out.push(Act { title: "Open in System Settings", icon: .System { name: s.apps[ix].icon.clone() }, keys: enter.clone(), act: .Main })
+            out.push(Act { title: "Copy Module ID", icon: glyph("copy-clipboard"), act: .CopyId, section: true })
+        }
+        .Power { .. } | .Open { .. } | .Refresh | .Trash =>
+            out.push(Act { title: "Open Command", icon: s.shown[s.selected].icon.clone(), keys: enter.clone(), act: .Main })
+        .Sum { .. } => out.push(Act { title: "Copy Answer", icon: glyph("copy-clipboard"), keys: enter.clone(), act: .Main })
+        .Url { .. } => {
+            out.push(Act { title: "Open in Browser", icon: glyph("globe-01"), keys: enter.clone(), act: .Main })
+            out.push(Act { title: "Copy Link", icon: glyph("copy-clipboard"), keys: ["ctrl", "shift", "C"], act: .CopyText })
+        }
+        .Path { .. } => {
+            out.push(Act { title: "Open", icon: glyph("folder"), keys: enter.clone(), act: .Main })
+            out.push(Act { title: "Copy Path", icon: glyph("copy-clipboard"), keys: ["ctrl", "shift", "C"], act: .CopyText })
+        }
+        .Theme { .. } => out.push(Act { title: "Set Theme", icon: glyph("brush"), keys: enter.clone(), act: .Main })
+        .Glyph { .. } => {
+            out.push(Act { title: "Copy to Clipboard", icon: glyph("copy-clipboard"), keys: enter.clone(), act: .Main })
+            out.push(Act { title: "Copy Name", icon: glyph("copy-clipboard"), act: .CopyText })
+        }
+        .Window { .. } => {
+            out.push(Act { title: "Focus Window", icon: glyph("app-window"), keys: enter.clone(), act: .Main })
+            out.push(Act { title: "Close Window", icon: glyph("x-mark-circle"), keys: ["ctrl", "Q"], act: .CloseWindow, danger: true })
+        }
+        .Clip { .. } => {
+            out.push(Act { title: "Copy to Clipboard", icon: glyph("copy-clipboard"), keys: enter.clone(), act: .Main })
+            out.push(Act { title: "Remove Entry", icon: glyph("trash"), keys: ["ctrl", "X"], act: .Forget, danger: true, section: true })
+        }
+    }
+    if !id.is_empty() {
+        let fav = s.memory.favorites.contains(id)
+        out.push(Act {
+            title: if fav { "Remove from favorites" } else { "Add to favorites" }
+            icon: glyph(if fav { "star-disabled" } else { "star" }), act: .ToggleFavorite, section: true
+        })
+        if fav {
+            out.push(Act { title: "Move up in favorites", icon: glyph("arrow-up"), keys: ["ctrl", "shift", "up"], act: .MoveUp })
+            out.push(Act { title: "Move down in favorites", icon: glyph("arrow-down"), keys: ["ctrl", "shift", "down"], act: .MoveDown })
+        }
+        out.push(Act { title: "Reset ranking", icon: glyph("arrow-counter-clockwise"), act: .ResetRanking })
+    }
+    out
+}
+
+/// Places in `actions` that the panel's filter leaves.
+pub fn State.panel_acts(s: State, acts: [Act]) -> Vec<u64> {
+    let m = vicinae.fzf.Matcher {}
+    let query = vicinae.fzf.Query.new(mut m, s.panel_query.value)
+    let out: Vec<u64> = []
+    for i in 0..acts.len {
+        if query.is_empty() || m.score(query, [field(acts[i].title, 1.0)]).quality >= vicinae.fzf.MIN_QUALITY { out.push(i) }
+    }
+    out
+}
+
+fn State.visit(mut s: State, id: str) {
+    if id.is_empty() { return }
+    let found = false
+    for v in mut s.memory.visits {
+        if v.id == id {
+            v.count += 1
+            v.last = s.now
+            found = true
+        }
+    }
+    if !found { s.memory.visits.push(Visit { id: id.clone(), count: 1, last: s.now }) }
+    s.effects.push(.Save)
+}
+
+fn State.go(mut s: State, page: Page) {
+    s.page = page
+    s.query = ui.TextField {}
+    s.panel = false
+    s.focus += 1
+    s.toast = ""
+    if page is .Windows { s.effects.push(.ListWindows) }
+    s.search()
+}
+
+/// Puts the launcher away with the root search cleared, as after launching something.
+fn State.close(mut s: State) {
+    s.go(.Root)
+    s.effects.push(.Hide)
+}
+
+/// Fresh state for the next time the window opens.
+pub fn State.reset(mut s: State) {
+    s.ask = .None
+    s.go(.Root)
+}
+
+fn State.launch(mut s: State, ix: u64, exec: str) {
+    let argv = vicinae.desktop.exec_args(s.apps[ix], exec)
+    if argv.is_empty() {
+        s.toast = "Failed to start app"
+        s.toast_bad = true
+        return
+    }
+    if s.apps[ix].terminal && !s.terminal.is_empty() {
+        let full = s.terminal.clone()
+        for a in argv { full.push(a.clone()) }
+        argv = move full
+    }
+    s.effects.push(.Run { argv, cwd: s.apps[ix].workdir.clone() })
+    s.close()
+}
+
+fn State.put_clip(mut s: State, move text: str) {
+    s.effects.push(.Copy { text })
+    s.close()
+}
+
+const LOGIN: [str; 6] = ["busctl", "--system", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager"]
+
+fn login_call(method: str, sig: str, arg: str) -> Vec<str> {
+    let argv: Vec<str> = []
+    for a in LOGIN { argv.push(a.clone()) }
+    argv.push(method.clone())
+    argv.push(sig.clone())
+    argv.push(arg.clone())
+    argv
+}
+
+fn State.power(mut s: State, verb: str) {
+    let pair: (Vec<str>, str) = match verb {
+        "lock" => (["loginctl", "lock-session"], "Failed to lock")
+        "hibernate" => (login_call("Hibernate", "b", "false"), "Failed to hibernate")
+        "reboot" => (login_call("Reboot", "b", "false"), "Failed to reboot")
+        "soft-reboot" => (login_call("RebootWithFlags", "t", "4"), "Failed to soft reboot")
+        "power-off" => (login_call("PowerOff", "b", "false"), "Failed to power off")
+        "suspend" => (login_call("Suspend", "b", "false"), "Failed to suspend")
+        "sleep" => (login_call("Sleep", "t", "0"), "Failed to sleep")
+        _ => (["busctl", "--user", "call", "org.kde.Shutdown", "/Shutdown", "org.kde.Shutdown", "logout"], "Failed to log out")
+    }
+    let (argv, fail) = move pair
+    s.close()
+    s.effects.push(.Call { argv, fail })
+}
+
+fn State.main(mut s: State) {
+    let target = s.shown[s.selected].target.clone()
+    let id = s.shown[s.selected].id.clone()
+    match target {
+        .Power { verb } => if verb != "lock" {
+            s.ask = .Some(Ask { title: "Are you sure", message: "High-impact operation, please confirm", confirm: "Confirm", verb: verb.clone() })
+            return
+        }
+        _ => ()
+    }
+    s.visit(id)
+    match target {
+        .App { ix } => {
+            let exec = s.apps[ix].exec.clone()
+            s.launch(ix, exec)
+        }
+        .Settings { ix } => {
+            let exec = s.apps[ix].exec.clone()
+            s.launch(ix, exec)
+        }
+        .Power { verb } => s.power(verb)
+        .Open { page } => s.go(page)
+        .Refresh => {
+            s.effects.push(.Rescan)
+            s.toast = "Apps successfully refreshed"
+            s.toast_bad = false
+        }
+        .Trash => {
+            s.effects.push(.Run { argv: ["xdg-open", "trash:/"], cwd: "" })
+            s.close()
+        }
+        .Sum { text } => s.put_clip(text)
+        .Url { url } => {
+            s.effects.push(.Run { argv: ["xdg-open", url], cwd: "" })
+            s.close()
+        }
+        .Path { path } => {
+            s.effects.push(.Run { argv: ["xdg-open", path], cwd: "" })
+            s.close()
+        }
+        .Theme { id: theme } => {
+            s.memory.theme = theme.clone()
+            s.palette = vicinae.theme.palette(s.themes, theme)
+            s.effects.push(.Save)
+            s.toast = "Theme successfully updated"
+            s.toast_bad = false
+            let at = s.selected
+            s.search()
+            s.selected = std.num.min(at, if s.shown.is_empty() { 0 } else { s.shown.len() - 1 })
+            s.reveal()
+        }
+        .Glyph { ix } => {
+            let text = s.glyphs[ix].text.clone()
+            s.put_clip(move text)
+        }
+        .Window { id: win } => {
+            s.close()
+            s.effects.push(kwin(win, "Failed to focus window"))
+        }
+        .Clip { ix } => {
+            let text = s.clips[ix].clone()
+            s.put_clip(move text)
+        }
+    }
+}
+
+/// Runs match `id` of KWin's own KRunner plugin, which focuses or closes a window.
+fn kwin(id: str, fail: str) -> Effect {
+    .Call {
+        argv: ["busctl", "--user", "call", "org.kde.KWin", "/WindowsRunner", "org.kde.krunner1", "Run", "ss", id.clone(), ""]
+        fail: fail.clone()
+    }
+}
+
+fn State.favorite(mut s: State, act: Do) {
+    let id = s.shown[s.selected].id.clone()
+    let favs: Vec<str> = []
+    let at: Option<u64> = .None
+    for i in 0..s.memory.favorites.len() {
+        if s.memory.favorites[i] == id { at = .Some(i) }
+        favs.push(s.memory.favorites[i].clone())
+    }
+    if at is .Some(i) {
+        let _ = try favs.remove(i)
+        if act is .MoveUp { let _ = try favs.insert(if i > 0 { i - 1 } else { 0 }, id.clone()) }
+        if act is .MoveDown { let _ = try favs.insert(std.num.min(i + 1, favs.len()), id.clone()) }
+    } else if act is .ToggleFavorite {
+        favs.push(id.clone())
+    }
+    s.memory.favorites = move favs
+    s.effects.push(.Save)
+    s.search()
+    for i in 0..s.shown.len() {
+        if s.shown[i].id == id {
+            s.selected = i
+            break
+        }
+    }
+    s.reveal()
+}
+
+fn State.run(mut s: State, act: Do) {
+    if s.selected >= s.shown.len() { return }
+    s.panel = false
+    s.focus += 1
+    s.toast = ""
+    let target = s.shown[s.selected].target.clone()
+    match act {
+        .Main => s.main()
+        .AppAction { n } => if target is .App { ix } {
+            let exec = s.apps[ix].actions[n].exec.clone()
+            let id = s.shown[s.selected].id.clone()
+            s.visit(id)
+            s.launch(ix, exec)
+        }
+        .Location => if target is .App { ix } {
+            let dir = std.path.parent(s.apps[ix].path) ?? "/"
+            s.effects.push(.Run { argv: ["xdg-open", dir], cwd: "" })
+            s.close()
+        }
+        .CopyId => match target {
+            .App { ix } => {
+                let text = s.apps[ix].id.clone()
+                s.put_clip(move text)
+            }
+            .Settings { ix } => {
+                let text = s.apps[ix].id.clone()
+                s.put_clip(move text)
+            }
+            _ => ()
+        }
+        .CopyPath => if target is .App { ix } {
+            let text = s.apps[ix].path.clone()
+            s.put_clip(move text)
+        }
+        .CopyText => match target {
+            .Url { url } => s.put_clip(url)
+            .Path { path } => s.put_clip(path)
+            .Glyph { ix } => {
+                let text = s.glyphs[ix].name.clone()
+                s.put_clip(move text)
+            }
+            _ => ()
+        }
+        .CloseWindow => if target is .Window { id } {
+            // KWin's action 1 is close; ids read `<action>_<uuid>`.
+            let cut = id.find("_") ?? { return }
+            s.effects.push(kwin("1${id[cut..id.len()]}", "Failed to close window"))
+            let left: Vec<OpenWindow> = []
+            for w in s.windows { if w.id != id { left.push(w.clone()) } }
+            s.windows = move left
+            s.search()
+        }
+        .Forget => if target is .Clip { ix } {
+            let _ = try s.clips.remove(ix)
+            s.effects.push(.SaveClips)
+            s.search()
+        }
+        .ToggleFavorite | .MoveUp | .MoveDown => s.favorite(act)
+        .ResetRanking => {
+            let id = s.shown[s.selected].id.clone()
+            let left: Vec<Visit> = []
+            for v in s.memory.visits { if v.id != id { left.push(v.clone()) } }
+            s.memory.visits = move left
+            s.effects.push(.Save)
+            s.search()
+            s.toast = "Ranking was successfully reset"
+            s.toast_bad = false
+        }
+    }
+}
+
+/// Remembers copied text, newest first and without repeats.
+pub fn State.clipped(mut s: State, text: str) {
+    if one_line(text).is_empty() || text.len() > 1_000_000 { return }
+    let kept: Vec<str> = [text.clone()]
+    for c in s.clips { if c != text && kept.len() < 500 { kept.push(c.clone()) } }
+    s.clips = move kept
+    s.effects.push(.SaveClips)
+    if s.page is .Clipboard { s.search() }
+}
+
+pub fn State.apply(mut s: State, move msg: Msg) {
+    match move msg {
+        .Typed { change } => {
+            if s.ask is .Some(_) { return }
+            let before = s.query.value.clone()
+            let _ = s.query.apply_change(change)
+            if s.query.value != before {
+                s.toast = ""
+                s.search()
+            }
+        }
+        .Filtered { change } => {
+            let before = s.panel_query.value.clone()
+            let _ = s.panel_query.apply_change(change)
+            if s.panel_query.value != before { s.panel_at = 0 }
+        }
+        .Move { by } => {
+            if s.ask is .Some(_) { return }
+            if s.panel {
+                let n = s.panel_acts(s.actions()).len()
+                if n == 0 { return }
+                s.panel_at = if by < 0 { (s.panel_at + n - 1) % n } else { (s.panel_at + 1) % n }
+            } else {
+                s.step(by)
+            }
+        }
+        .Side { by } => {
+            let n = s.shown.len()
+            if n == 0 { return }
+            s.selected = if by < 0 { (s.selected + n - 1) % n } else { (s.selected + 1) % n }
+            s.reveal()
+        }
+        .Section { down } => if !s.panel { s.jump(down) }
+        .Enter => {
+            if s.ask is .Some(a) {
+                let yes = a.on_yes
+                s.answer(yes)
+            } else if s.panel {
+                let acts = s.actions()
+                let left = s.panel_acts(acts)
+                if s.panel_at < left.len() { s.run(acts[left[s.panel_at]].act) }
+            } else {
+                s.run(.Main)
+            }
+        }
+        .Pick { at } => {
+            s.toast = ""
+            // A second click on the same entry opens it, as a double click does in Vicinae.
+            let twice = s.selected == at && s.clicked_ms != 0 && s.now_ms - s.clicked_ms < DOUBLE_CLICK_MS
+            s.selected = at
+            s.clicked_ms = if twice { 0 } else { s.now_ms }
+            if twice { s.run(.Main) } else { s.focus += 1 }
+        }
+        .Hover { at } => s.panel_at = at
+        .Back => if !(s.page is .Root) { s.go(.Root) }
+        .Escape => {
+            if s.ask is .Some(_) {
+                s.answer(false)
+            } else if s.panel {
+                s.panel = false
+                s.focus += 1
+            } else if !s.query.value.is_empty() && s.page is .Root {
+                s.query = ui.TextField {}
+                s.search()
+            } else if !(s.page is .Root) {
+                s.go(.Root)
+            } else {
+                s.effects.push(.Hide)
+            }
+        }
+        .ToRoot => s.go(.Root)
+        .Panel => {
+            if s.shown.is_empty() { return }
+            s.panel = !s.panel
+            s.panel_at = 0
+            s.panel_query = ui.TextField {}
+            s.focus += 1
+        }
+        .PanelPick { at } => {
+            let acts = s.actions()
+            if at < acts.len() { s.run(acts[at].act) }
+        }
+        .Shortcut { act } => {
+            for a in s.actions() {
+                if a.act == act {
+                    s.run(act)
+                    break
+                }
+            }
+        }
+        .Wheel { dy } => {
+            s.scroll += dy
+            s.clamp_scroll()
+        }
+        .AskSide { yes } => if s.ask is .Some(a) { s.ask = .Some(Ask { on_yes: yes, title: a.title.clone(), message: a.message.clone(), confirm: a.confirm.clone(), verb: a.verb.clone() }) }
+        .AskDone { yes } => s.answer(yes)
+    }
+}
+
+fn State.answer(mut s: State, yes: bool) {
+    let .Some(a) = s.ask.clone() else { return }
+    s.ask = .None
+    s.focus += 1
+    if yes {
+        let id = s.shown[s.selected].id.clone()
+        s.visit(id)
+        s.power(a.verb)
+    }
+}
+
+fn app(id: str, name: str) -> vicinae.desktop.App {
+    vicinae.desktop.App {
+        id: "$id.desktop", path: "/usr/share/applications/$id.desktop", name: name.clone(), plain_name: name.clone(), exec: "$id %U"
+        icon: id.clone()
+    }
+}
+
+fn sample() -> State {
+    let s = State { now: 1_800_000_000, themes: vicinae.theme.builtins() }
+    s.apps = [app("firefox", "Firefox"), app("kate", "Kate"), app("org.kde.dolphin", "Dolphin"), app("kcm_kscreen", "Display Configuration")]
+    s.apps[0].actions.push(vicinae.desktop.Action { name: "New Window", exec: "firefox --new-window" })
+    s.apps[3].shown = false
+    s.glyphs = [
+        Glyph { text: "a", name: "one", category: "A", fields: [field("one", 1.0)] }
+        Glyph { text: "b", name: "two", category: "A", fields: [field("two", 1.0)] }
+        Glyph { text: "c", name: "three", category: "B", fields: [field("three", 1.0)] }
+    ]
+    s.index()
+    s.search()
+    s
+}
+
+fn typed(mut s: State, text: str) {
+    s.query.set(text)
+    s.search()
+}
+
+test "typing ranks the app first and Enter launches it" {
+    let s = sample()
+    typed(mut s, "fire")
+    assert s.shown[0].title == "Firefox"
+    s.apply(.Enter)
+    assert s.effects.contains(Effect.Run { argv: ["firefox"], cwd: "" })
+    assert s.effects.contains(Effect.Hide)
+    assert s.query.value == ""
+    assert s.memory.visits[0].id == "applications:firefox"
+}
+
+test "one click selects and two open" {
+    let s = sample()
+    typed(mut s, "")
+    s.now_ms = 1000
+    s.apply(.Pick { at: 2 })
+    assert s.selected == 2
+    assert s.effects.is_empty()
+    s.now_ms = 2000
+    s.apply(.Pick { at: 2 })
+    assert s.effects.is_empty()
+    s.now_ms = 2200
+    s.apply(.Pick { at: 2 })
+    assert !s.effects.is_empty() || s.ask is .Some(_)
+}
+
+test "what was used last leads the suggestions" {
+    let s = sample()
+    typed(mut s, "dolphin")
+    s.apply(.Enter)
+    assert s.shown[0].title == "Dolphin"
+}
+
+test "settings modules are listed though they hide themselves" {
+    let s = sample()
+    typed(mut s, "display")
+    assert s.shown[0].id == "kde-settings:kcm_kscreen"
+    assert s.shown[0].accessory == "KDE Settings"
+}
+
+test "app actions run their own command" {
+    let s = sample()
+    typed(mut s, "firefox")
+    s.apply(.Shortcut { act: .AppAction { n: 0 } })
+    assert s.effects.contains(Effect.Run { argv: ["firefox", "--new-window"], cwd: "" })
+}
+
+test "terminal apps run inside the terminal" {
+    let s = sample()
+    s.terminal = ["konsole", "-e"]
+    s.apps[1].terminal = true
+    typed(mut s, "kate")
+    s.apply(.Enter)
+    assert s.effects.contains(Effect.Run { argv: ["konsole", "-e", "kate"], cwd: "" })
+}
+
+test "power commands ask first and default to no" {
+    let s = sample()
+    typed(mut s, "power off")
+    assert s.shown[0].id == "power:power-off"
+    s.apply(.Enter)
+    assert s.ask is .Some(_)
+    s.apply(.Enter)
+    assert s.ask is .None
+    assert s.effects.is_empty()
+    s.apply(.Enter)
+    s.apply(.AskSide { yes: true })
+    s.apply(.Enter)
+    let calls: u64 = 0
+    for e in s.effects { if e is .Call { fail, .. } { if fail == "Failed to power off" { calls += 1 } } }
+    assert calls == 1
+}
+
+test "sums appear when nothing else matches" {
+    let s = sample()
+    typed(mut s, "12*12")
+    assert s.rows[1] is .Sum
+    s.apply(.Enter)
+    assert s.effects.contains(Effect.Copy { text: "144" })
+}
+
+test "favorites lead the empty search and can be reordered" {
+    let s = sample()
+    typed(mut s, "kate")
+    s.apply(.Shortcut { act: .ToggleFavorite })
+    typed(mut s, "firefox")
+    s.apply(.Shortcut { act: .ToggleFavorite })
+    typed(mut s, "")
+    assert s.shown[0].title == "Kate"
+    assert s.shown[1].title == "Firefox"
+    s.selected = 1
+    s.apply(.Shortcut { act: .MoveUp })
+    assert s.shown[0].title == "Firefox"
+    assert s.selected == 0
+    s.apply(.Shortcut { act: .ToggleFavorite })
+    assert s.shown[0].title == "Kate"
+}
+
+test "selection wraps and stays in view" {
+    let s = sample()
+    s.list_h = 100.0
+    s.apply(.Move { by: -1 })
+    assert s.selected == s.shown.len() - 1
+    assert s.scroll > 0.0
+    s.apply(.Move { by: 1 })
+    assert s.selected == 0
+    assert s.scroll == 0.0
+}
+
+test "grids move by row and column" {
+    let s = sample()
+    s.go(.Glyphs)
+    assert s.shown.len() == 3
+    s.apply(.Side { by: 1 })
+    assert s.selected == 1
+    s.apply(.Move { by: 1 })
+    assert s.selected == 2
+    s.apply(.Move { by: 1 })
+    assert s.selected == 0
+}
+
+test "Escape unwinds one step at a time" {
+    let s = sample()
+    s.go(.Themes)
+    s.apply(.Panel)
+    assert s.panel
+    s.apply(.Escape)
+    assert !s.panel
+    s.apply(.Escape)
+    assert s.page is .Root
+    typed(mut s, "x")
+    s.apply(.Escape)
+    assert s.query.value == ""
+    assert !s.effects.contains(Effect.Hide)
+    s.apply(.Escape)
+    assert s.effects.contains(Effect.Hide)
+}
+
+test "the panel filters its actions" {
+    let s = sample()
+    typed(mut s, "firefox")
+    s.apply(.Panel)
+    s.panel_query.set("location")
+    s.apply(.Enter)
+    assert s.effects.contains(Effect.Run { argv: ["xdg-open", "/usr/share/applications"], cwd: "" })
+}
+
+test "setting a theme repaints and is remembered" {
+    let s = sample()
+    s.go(.Themes)
+    typed(mut s, "sandstone")
+    s.apply(.Enter)
+    assert s.memory.theme == "vicinae-light"
+    assert s.palette.light
+    assert s.effects.contains(Effect.Save)
+}
+
+test "windows focus and close through KWin" {
+    let s = sample()
+    s.go(.Windows)
+    assert s.effects.contains(Effect.ListWindows)
+    s.windows = [OpenWindow { id: "0_{abc}", title: "Mail", icon: "mail" }]
+    s.search()
+    s.apply(.Shortcut { act: .CloseWindow })
+    assert s.shown.is_empty()
+    let closed = false
+    for e in s.effects { if e is .Call { argv, .. } { if argv.contains("1_{abc}") { closed = true } } }
+    assert closed
+}
+
+test "copied text is kept once, newest first" {
+    let s = sample()
+    s.clipped("one")
+    s.clipped("two")
+    s.clipped("one")
+    s.clipped("  ")
+    assert s.clips == ["one", "two"]
+}
+
+test "links and hosts open in the browser, words do not" {
+    assert is_url("github.com/vicinaehq")
+    assert is_url("https://example.test/x")
+    assert !is_url("readme.md")
+    assert !is_url("3.14")
+    assert !is_url("firefox")
+}

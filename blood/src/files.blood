@@ -1,0 +1,169 @@
+/// Where the launcher keeps and finds things, and how it reads and writes them.
+namespace vicinae.files
+
+pub struct Places {
+    home: str
+    /// Folders that may hold `applications`, `icons` and `vicinae/themes`, most important first.
+    data: Vec<str>
+    config: str
+    state: str
+    /// Folder of the control socket.
+    run: str
+    path: str
+    /// Folder with `icons`, `themes` and `glyphs.tsv`.
+    assets: str
+}
+
+fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.is_empty() { fallback.clone() } else { move value }
+}
+
+pub fn Places.read() -> Places needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = env("HOME", "/")
+    let data: Vec<str> = [env("XDG_DATA_HOME", "$home/.local/share")]
+    for d in env("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":") {
+        if !d.is_empty() && !data.contains(d) { data.push(d.clone()) }
+    }
+    let run = env("XDG_RUNTIME_DIR", "/tmp")
+    Places {
+        config: env("XDG_CONFIG_HOME", "$home/.config"), state: "${env("XDG_STATE_HOME", "$home/.local/state")}/vicinae-blood"
+        run: "$run/vicinae-blood", path: env("PATH", "/usr/local/bin:/usr/bin:/bin"), assets: find_assets(), data, home
+    }
+}
+
+/// The installed assets beside the program, or a checkout's own.
+fn find_assets() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let set = env("VICINAE_ASSETS", "")
+    if !set.is_empty() { return set }
+    let exe = std.sys.Process.self_path() ?? ""
+    let dir = std.path.parent(exe) ?? "."
+    for at in ["$dir/../share/vicinae-blood", "$dir/share", "$dir/../share"] {
+        if std.sys.Fs.exists("$at/glyphs.tsv") ?? false { return at.clone() }
+    }
+    "$dir/share"
+}
+
+/// The value of `key` under `[section]` of an ini file.
+pub fn ini(text: str, section: str, key: str) -> Option<str> {
+    let inside = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            inside = line == "[$section]"
+            continue
+        }
+        if !inside { continue }
+        let at = line.find("=") ?? { continue }
+        if line[0..at].trim() == key { return .Some(line[at + 1..line.len()].trim().clone()) }
+    }
+    .None
+}
+
+/// KDE's icon theme, `breeze` when none is set.
+pub fn icon_theme(p: Places) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${p.config}/kdeglobals") ?? ""
+    ini(text, "Icons", "Theme") ?? "breeze"
+}
+
+pub fn load_glyphs(assets: str) -> Vec<vicinae.model.Glyph> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$assets/glyphs.tsv") ?? ""
+    let out: Vec<vicinae.model.Glyph> = []
+    for line in text.split("\n") {
+        let cells = line.split("\t")
+        if cells.len() < 4 { continue }
+        out.push(vicinae.model.Glyph {
+            text: cells[0].clone(), name: cells[1].clone(), category: cells[2].clone()
+            fields: [
+                vicinae.fzf.Field { text: vicinae.fzf.fold(cells[1]), weight: 1.0 }
+                vicinae.fzf.Field { text: vicinae.fzf.fold(cells[3]), weight: 0.6 }
+            ]
+        })
+    }
+    out
+}
+
+/// What was remembered, or a first memory with the theme and favorites of an installed Vicinae.
+pub fn load_memory(p: Places) -> vicinae.model.Memory needs { std.sys.Fs } {
+    let first = vicinae.model.Memory { theme: "vicinae-dark", favorites: Vec.new(), visits: Vec.new() }
+    let path = "${p.state}/state.json"
+    let saved = std.sys.Fs.read_text(path) ?? ""
+    if !saved.is_empty() { return std.json.decode<vicinae.model.Memory>(saved) ?? first }
+    let text = std.sys.Fs.read_text("${p.config}/vicinae/settings.json") ?? { return first }
+    imported(text) ?? first
+}
+
+/// The theme and favorites in Vicinae's own settings, which allow `//` comments on their own line.
+fn imported(text: str) -> vicinae.model.Memory fails { std.json.Bad } {
+    let plain = ""
+    for line in text.split("\n") {
+        if !line.trim().starts_with("//") {
+            plain.push(line)
+            plain.push("\n")
+        }
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(plain))
+    let out = vicinae.model.Memory { theme: "vicinae-dark", favorites: Vec.new(), visits: Vec.new() }
+    if root.opt_field("theme")? is .Some(theme) {
+        if theme.opt_field("dark")? is .Some(dark) { out.theme = dark.str_or("name", "vicinae-dark")? }
+    }
+    if root.opt_field("favorites")? is .Some(list) {
+        for item in list.decode<Vec<str>>()? { if !item.is_empty() { out.favorites.push(item.clone()) } }
+    }
+    out
+}
+
+/// Creates the state and socket folders for the user alone.
+pub fn make_dirs(p: Places) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in [p.state.clone(), p.run.clone()] {
+        if std.sys.Fs.exists(dir)? { continue }
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+    }
+}
+
+/// Windows KWin offers to KRunner for the query `window`: `[id, title, icon, ...]` each.
+pub fn parse_windows(reply: str) -> Vec<vicinae.model.OpenWindow> {
+    let out: Vec<vicinae.model.OpenWindow> = []
+    let root = std.json.decode<std.json.Value>(reply) ?? { return out }
+    let .Object { keys, values } = root else { return out }
+    for i in 0..keys.len() {
+        if keys[i] != "data" { continue }
+        let .List { items: args } = values[i] else { continue }
+        if args.len() == 0 { continue }
+        let .List { items: found } = args[0] else { continue }
+        for j in 0..found.len() {
+            let .List { items: cells } = found[j] else { continue }
+            if cells.len() < 3 { continue }
+            let .Str { value: id } = cells[0] else { continue }
+            let .Str { value: title } = cells[1] else { continue }
+            let .Str { value: icon } = cells[2] else { continue }
+            // Other actions of the runner start with another digit; 0 focuses.
+            if id.starts_with("0_") { out.push(vicinae.model.OpenWindow { id: id.clone(), title: title.clone(), icon: icon.clone() }) }
+        }
+    }
+    out
+}
+
+test "ini values are read from their own section" {
+    let text = "[General]\nTheme=no\n[Icons]\nTheme = breeze-dark\n"
+    assert ini(text, "Icons", "Theme") == .Some("breeze-dark")
+    assert ini(text, "Icons", "Other") is .None
+}
+
+test "KWin's reply lists its windows" {
+    let reply = "{\"type\":\"a(sssida{sv})\",\"data\":[[[\"0_{a}\",\"Mail\",\"mail\",100,0.8,{}],[\"1_{a}\",\"Close\",\"x\",1,0.1,{}]]]}"
+    let found = parse_windows(reply)
+    assert found.len() == 1
+    assert found[0].title == "Mail"
+    assert parse_windows("").is_empty()
+    assert parse_windows("{\"type\":\"\",\"data\":[]}").is_empty()
+}
+
+test "favorites and the theme come over from Vicinae" {
+    let text = "// Vicinae\n{\n  // look\n  \"theme\": {\"dark\": {\"name\": \"nord\"}},\n  \"favorites\": [\"applications:firefox\"]\n}\n"
+    let m = imported(text)?
+    assert m.theme == "nord"
+    assert m.favorites == ["applications:firefox"]
+    assert imported("{}")?.theme == "vicinae-dark"
+}

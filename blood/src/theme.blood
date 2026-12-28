@@ -1,0 +1,396 @@
+/// Vicinae theme files (`extra/themes/*.toml`), with the same keys, references and fallbacks as
+/// `src/server/src/theme`.
+namespace vicinae.theme
+
+@derive(Copy, Eq, Show)
+pub struct Paint { rgb: u32 = 0, a: f32 = 1.0 }
+
+/// A theme color as written: a literal, or a reference to another key, plus adjustments.
+@derive(Eq, Show)
+struct Spec {
+    paint: Paint = Paint {}
+    link: str = ""
+    opacity: Option<f64> = .None
+    lighter: i64 = 0
+    darker: i64 = 0
+}
+
+pub struct Theme {
+    id: str
+    name: str
+    description: str = ""
+    light: bool = false
+    inherits: str = ""
+    colors: Map<str, Spec> = Map.new()
+}
+
+/// Every color the launcher paints with, resolved once per theme change.
+@derive(Copy, Eq, Show)
+pub struct Palette {
+    light: bool = false
+    background: Paint = Paint {}
+    foreground: Paint = Paint {}
+    muted: Paint = Paint {}
+    placeholder: Paint = Paint {}
+    danger: Paint = Paint {}
+    success: Paint = Paint {}
+    accent: Paint = Paint {}
+    accent_fg: Paint = Paint {}
+    border: Paint = Paint {}
+    window_border: Paint = Paint {}
+    outer_border: Paint = Paint {}
+    footer: Paint = Paint {}
+    selection_bg: Paint = Paint {}
+    selection_fg: Paint = Paint {}
+    selection_fg2: Paint = Paint {}
+    hover_bg: Paint = Paint {}
+    popover_bg: Paint = Paint {}
+    popover_border: Paint = Paint {}
+    grid_bg: Paint = Paint {}
+    grid_outline: Paint = Paint {}
+    scrollbar: Paint = Paint {}
+    red: Paint = Paint {}
+    cyan: Paint = Paint {}
+    blue: Paint = Paint {}
+    green: Paint = Paint {}
+    orange: Paint = Paint {}
+    purple: Paint = Paint {}
+    yellow: Paint = Paint {}
+    magenta: Paint = Paint {}
+}
+
+const DARK: str = r#"
+[meta]
+name = "Vicinae Inkwell"
+description = "Default Vicinae dark palette"
+variant = "dark"
+[colors.core]
+background = "0f1014"
+secondary_background = "15161b"
+foreground = "e7e5e4"
+border = "373842"
+accent = "b8944e"
+accent_foreground = "0f1014"
+[colors.list.item.selection]
+background = "272831"
+[colors.grid.item]
+background = "1b1c22"
+[colors.accents]
+red = "B9543B"
+orange = "F0883E"
+yellow = "c9a76e"
+green = "3A9C61"
+cyan = "6a8a7c"
+blue = "2F6FED"
+magenta = "BC8CFF"
+purple = "BC8CFF"
+"#
+
+const LIGHT: str = r#"
+[meta]
+name = "Vicinae Sandstone"
+description = "Default Vicinae light palette"
+variant = "light"
+[colors.core]
+background = "faf8f4"
+secondary_background = "f0ece5"
+foreground = "1c1917"
+border = "82807a"
+accent = "8a6d35"
+[colors.list.item.selection]
+background = "cac0aa"
+[colors.grid.item]
+background = "e6e1d5"
+[colors.accents]
+red = "b9543b"
+orange = "c97a30"
+yellow = "9a7b3f"
+green = "2d7a4d"
+cyan = "44635a"
+blue = "1F6FEB"
+magenta = "8B6EBF"
+purple = "8B6EBF"
+"#
+
+fn channel(p: Paint, shift: u32) -> f64 { ((p.rgb >> shift) & 255).to_f64() }
+
+fn byte_of(x: f64) -> u32 {
+    if x <= 0.0 { 0 } else if x >= 255.0 { 255 } else { (x + 0.5).to_u32() }
+}
+
+fn pack(r: f64, g: f64, b: f64, a: f32) -> Paint {
+    Paint { rgb: (byte_of(r) << 16) | (byte_of(g) << 8) | byte_of(b), a }
+}
+
+/// Scales brightness: 1.1 is Qt's `lighter(110)`, 1/1.1 its `darker(110)`.
+pub fn Paint.scaled(p: Paint, by: f64) -> Paint {
+    pack(channel(p, 16) * by, channel(p, 8) * by, channel(p, 0) * by, p.a)
+}
+
+pub fn Paint.fade(p: Paint, a: f32) -> Paint { Paint { rgb: p.rgb, a } }
+
+/// `p` moved a fraction `t` of the way to `q`.
+pub fn Paint.mix(p: Paint, q: Paint, t: f64) -> Paint {
+    let r = channel(p, 16) + (channel(q, 16) - channel(p, 16)) * t
+    let g = channel(p, 8) + (channel(q, 8) - channel(p, 8)) * t
+    let b = channel(p, 0) + (channel(q, 0) - channel(p, 0)) * t
+    pack(r, g, b, p.a + (q.a - p.a) * t.to_f32())
+}
+
+/// The opaque color `p` gives when painted over `base`, blended as Qt does.
+pub fn Paint.over(p: Paint, base: Paint) -> Paint {
+    let out = base.mix(Paint { rgb: p.rgb }, p.a.to_f64())
+    Paint { rgb: out.rgb }
+}
+
+pub fn Paint.color(p: Paint) -> ui.Color { ui.Color.from_rgb(p.rgb, p.a) }
+
+fn hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+/// `#rgb`, `#rrggbb` or Qt's `#aarrggbb`, the hash optional.
+pub fn parse_hex(text: str) -> Option<Paint> {
+    let at: u64 = if text.starts_with("#") { 1 } else { 0 }
+    let n = text.len() - at
+    let v: u32 = 0
+    if n != 3 && n != 6 && n != 8 { return .None }
+    let alpha: u32 = 255
+    for i in 0..n {
+        let .Some(d) = hex_digit(text.byte(at + i)) else { return .None }
+        if n == 8 && i < 2 {
+            alpha = if i == 0 { d * 16 } else { alpha + d }
+        } else if n == 3 {
+            v = (v << 8) | (d * 17)
+        } else {
+            v = (v << 4) | d
+        }
+    }
+    .Some(Paint { rgb: v, a: alpha.to_f32() / 255.0 })
+}
+
+fn parse_name(text: str) -> Option<Spec> {
+    if text.starts_with("colors.") { return .Some(Spec { link: text[7..text.len()].clone() }) }
+    if parse_hex(text) is .Some(p) { return .Some(Spec { paint: p }) }
+    .None
+}
+
+fn parse_spec(v: toml.Value) -> Option<Spec> {
+    if v.get_str("name") is .Some(name) {
+        let .Some(spec) = parse_name(name) else { return .None }
+        spec.opacity = v.get_float("opacity")
+        spec.lighter = v.get_int("lighter") ?? 0
+        spec.darker = v.get_int("darker") ?? 0
+        return .Some(move spec)
+    }
+    .None
+}
+
+fn collect(v: toml.Value, prefix: str, mut out: Map<str, Spec>) {
+    if v is .Table { entries } {
+        for f in entries {
+            let path = if prefix.is_empty() { f.key.clone() } else { "$prefix.${f.key}" }
+            match f.value {
+                .Str { v: s } => if parse_name(s) is .Some(spec) { out.insert(move path, move spec) }
+                .Table { .. } => if parse_spec(f.value) is .Some(spec) {
+                    out.insert(move path, move spec)
+                } else {
+                    collect(f.value, path, mut out)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Reads one theme file. `.None` when it is not TOML or has no name.
+pub fn parse(id: str, text: str) -> Option<Theme> {
+    let doc = toml.parse(text) ?? { return .None }
+    let .Some(meta) = doc.get_table("meta") else { return .None }
+    let .Some(name) = meta.get_str("name") else { return .None }
+    let light = (meta.get_str("variant") ?? "dark") == "light"
+    let t = Theme {
+        id: id.clone(), name, light
+        description: meta.get_str("description") ?? ""
+        inherits: meta.get_str("inherits") ?? (if light { "vicinae-light" } else { "vicinae-dark" })
+    }
+    if doc.get_table("colors") is .Some(colors) { collect(colors, "", mut t.colors) }
+    .Some(move t)
+}
+
+pub fn builtins() -> Vec<Theme> {
+    let out: Vec<Theme> = []
+    if parse("vicinae-dark", DARK) is .Some(t) { out.push(move t) }
+    if parse("vicinae-light", LIGHT) is .Some(t) { out.push(move t) }
+    out
+}
+
+fn position(all: [Theme], id: str) -> Option<u64> {
+    for i in 0..all.len { if all[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Color `key` of theme `at`: its own value, else the rule Vicinae derives it by, else its
+/// parent's.
+fn resolve(all: [Theme], at: u64, key: str, depth: u64) -> Paint {
+    if depth > 24 { return Paint { rgb: 0xff00ff } }
+    let next = depth + 1
+    if all[at].colors.get_view(key) is .Some(spec) {
+        if spec.link == key { return inherit(all, at, key, next) }
+        let p = spec.paint
+        if !spec.link.is_empty() {
+            p = resolve(all, at, spec.link, next)
+            if spec.opacity is .Some(o) {
+                p = resolve(all, at, "core.background", next).mix(p, o)
+            }
+        } else if spec.opacity is .Some(o) {
+            p.a = o.to_f32()
+        }
+        if spec.darker > 0 { p = p.scaled(100.0 / (100 + spec.darker).to_f64()) }
+        if spec.lighter > 0 { p = p.scaled((100 + spec.lighter).to_f64() / 100.0) }
+        return p
+    }
+    let light = all[at].light
+    let hover = "list.item.selection.background"
+    match key {
+        "core.accent" | "text.links.default" => resolve(all, at, "accents.blue", next)
+        "core.accent_foreground" => best_on(resolve(all, at, "core.accent", next))
+        "text.default" | "list.item.selection.foreground" | "list.item.hover.foreground"
+        | "grid.item.selection.outline" => resolve(all, at, "core.foreground", next)
+        "text.muted" => resolve(all, at, "text.default", next).fade(0.7)
+        "text.placeholder" => resolve(all, at, "text.default", next).fade(0.6)
+        "text.danger" => resolve(all, at, "accents.red", next)
+        "text.success" => resolve(all, at, "accents.green", next)
+        "list.item.selection.background" | "grid.item.background" | "main_window.footer.background" =>
+            resolve(all, at, "core.secondary_background", next)
+        "list.item.selection.secondary_foreground" => resolve(all, at, "list.item.selection.foreground", next)
+        "list.item.hover.background" => if light {
+            resolve(all, at, hover, next).mix(resolve(all, at, "core.background", next), 0.25)
+        } else {
+            resolve(all, at, hover, next).scaled(1.0 / 1.1)
+        }
+        "main_window.border" => resolve(all, at, "core.border", next).scaled(if light { 1.0 / 1.1 } else { 1.1 })
+        "main_window.outer_border" => Paint { rgb: 0, a: if light { 0.15 } else { 0.5 } }
+        "popover.background" => resolve(all, at, "core.background", next)
+        "popover.border" => resolve(all, at, "main_window.border", next)
+        "scrollbars.background" => resolve(all, at, "core.foreground", next).fade(0.25)
+        _ => inherit(all, at, key, next)
+    }
+}
+
+fn inherit(all: [Theme], at: u64, key: str, depth: u64) -> Paint {
+    let fallback = if all[at].light { "vicinae-light" } else { "vicinae-dark" }
+    let parent = position(all, all[at].inherits) ?? (position(all, fallback) ?? at)
+    if parent == at { return Paint { rgb: if all[at].light { 0 } else { 0xffffff } } }
+    resolve(all, parent, key, depth)
+}
+
+fn linear(v: f64) -> f64 {
+    let c = v / 255.0
+    if c <= 0.03928 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+fn luminance(p: Paint) -> f64 {
+    0.2126 * linear(channel(p, 16)) + 0.7152 * linear(channel(p, 8)) + 0.0722 * linear(channel(p, 0))
+}
+
+fn best_on(p: Paint) -> Paint {
+    let l = luminance(p)
+    if (l + 0.05) / 0.05 > 1.05 / (l + 0.05) { Paint { rgb: 0 } } else { Paint { rgb: 0xffffff } }
+}
+
+/// The palette of theme `id`, or of Inkwell when there is no such theme.
+pub fn palette(all: [Theme], id: str) -> Palette {
+    let at = position(all, id) ?? 0
+    let p = Palette {
+        light: all[at].light
+        background: resolve(all, at, "core.background", 0)
+        foreground: resolve(all, at, "core.foreground", 0)
+        muted: resolve(all, at, "text.muted", 0)
+        placeholder: resolve(all, at, "text.placeholder", 0)
+        danger: resolve(all, at, "text.danger", 0)
+        success: resolve(all, at, "text.success", 0)
+        accent: resolve(all, at, "core.accent", 0)
+        accent_fg: resolve(all, at, "core.accent_foreground", 0)
+        border: resolve(all, at, "core.border", 0)
+        window_border: resolve(all, at, "main_window.border", 0)
+        outer_border: resolve(all, at, "main_window.outer_border", 0)
+        footer: resolve(all, at, "main_window.footer.background", 0)
+        selection_bg: resolve(all, at, "list.item.selection.background", 0)
+        selection_fg: resolve(all, at, "list.item.selection.foreground", 0)
+        selection_fg2: resolve(all, at, "list.item.selection.secondary_foreground", 0)
+        hover_bg: resolve(all, at, "list.item.hover.background", 0)
+        popover_bg: resolve(all, at, "popover.background", 0)
+        popover_border: resolve(all, at, "popover.border", 0)
+        grid_bg: resolve(all, at, "grid.item.background", 0)
+        grid_outline: resolve(all, at, "grid.item.selection.outline", 0)
+        scrollbar: resolve(all, at, "scrollbars.background", 0)
+        red: resolve(all, at, "accents.red", 0)
+        cyan: resolve(all, at, "accents.cyan", 0)
+        blue: resolve(all, at, "accents.blue", 0)
+        green: resolve(all, at, "accents.green", 0)
+        orange: resolve(all, at, "accents.orange", 0)
+        purple: resolve(all, at, "accents.purple", 0)
+        yellow: resolve(all, at, "accents.yellow", 0)
+        magenta: resolve(all, at, "accents.magenta", 0)
+    }
+    // Blood blends in linear light, which would brighten every translucent tint.
+    p.background.a = 1.0
+    p.popover_bg = p.popover_bg.over(p.background)
+    p.popover_border = p.popover_border.over(p.popover_bg)
+    p.placeholder = p.placeholder.over(p.background)
+    p.muted = p.muted.over(p.background)
+    p.border = p.border.over(p.background)
+    p.footer = p.footer.over(p.background)
+    p.selection_bg = p.selection_bg.over(p.background)
+    p.selection_fg2 = p.selection_fg2.over(p.selection_bg)
+    p.hover_bg = p.hover_bg.over(p.background)
+    p.grid_bg = p.grid_bg.over(p.background)
+    p
+}
+
+/// The built-in themes plus every `*.toml` in the `themes` folder of each data directory; the
+/// first of two themes with one id wins.
+pub fn load_all(data_dirs: [str]) -> Vec<Theme> needs { std.sys.Fs } {
+    let out = builtins()
+    for dir in data_dirs {
+        let folder = "$dir/themes"
+        let entries = std.sys.Fs.list(folder) ?? []
+        for e in entries {
+            if !e.name.ends_with(".toml") { continue }
+            let id = e.name[0..e.name.len() - 5].clone()
+            if position(out, id) is .Some(_) { continue }
+            let text = std.sys.Fs.read_text("$folder/${e.name}") ?? { continue }
+            if parse(id, text) is .Some(t) { out.push(move t) }
+        }
+    }
+    out
+}
+
+test "hex colors" {
+    assert parse_hex("#0f1014") == .Some(Paint { rgb: 0x0f1014 })
+    assert parse_hex("fff") == .Some(Paint { rgb: 0xffffff })
+    assert parse_hex("nope") == .None
+}
+
+test "a theme overrides, derives and inherits" {
+    let all = builtins()
+    let t = parse("x", "[meta]\nname = \"X\"\nvariant = \"dark\"\n[colors.core]\nforeground = \"#102030\"\naccent = \"colors.accents.red\"\n[colors.text.muted]\nname = \"#ffffff\"\nopacity = 0.5\n")
+    let .Some(theme) = move t else { fail std.Malformed { at: 0 } }
+    all.push(move theme)
+    let p = palette(all, "x")
+    assert p.selection_fg == Paint { rgb: 0x102030 }
+    assert p.accent == Paint { rgb: 0xB9543B }
+    // Half white over the background.
+    assert p.muted == Paint { rgb: 0x87888a }
+    assert p.background == Paint { rgb: 0x0f1014 }
+}
+
+test "an unknown theme falls back to Inkwell" {
+    let all = builtins()
+    assert palette(all, "missing") == palette(all, "vicinae-dark")
+    assert palette(all, "vicinae-light").light
+}

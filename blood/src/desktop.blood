@@ -1,0 +1,304 @@
+/// Installed applications, read from freedesktop desktop entries.
+namespace vicinae.desktop
+
+@derive(Eq, Show)
+pub struct Action { name: str, exec: str }
+
+@derive(Eq, Show)
+pub struct App {
+    id: str
+    path: str
+    name: str
+    /// The name before translation, so an app is still found by it.
+    plain_name: str
+    icon: str = ""
+    exec: str = ""
+    try_exec: str = ""
+    workdir: str = ""
+    wm_class: str = ""
+    keywords: Vec<str> = Vec.new()
+    categories: Vec<str> = Vec.new()
+    actions: Vec<Action> = Vec.new()
+    terminal: bool = false
+    shown: bool = true
+}
+
+/// The reader's language and desktop, which pick translations and hide foreign entries.
+pub struct Locale { lang: str = "", desktops: Vec<str> = Vec.new() }
+
+/// Locale from the environment, as `ll_CC` without encoding or modifier.
+pub fn Locale.read() -> Locale needs { std.sys.Env } {
+    let raw = ""
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let got = std.sys.Env.var(name) ?? ""
+        if !got.is_empty() {
+            raw = got
+            break
+        }
+    }
+    let end = raw.len()
+    for i in 0..raw.len() {
+        if raw.byte(i) == '.' || raw.byte(i) == '@' {
+            end = i
+            break
+        }
+    }
+    let desktops: Vec<str> = []
+    for d in (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").split(":") {
+        if !d.is_empty() { desktops.push(d.clone()) }
+    }
+    Locale { lang: raw[0..end].clone(), desktops }
+}
+
+/// How well a key's `[tag]` fits: 0 not at all, 1 untranslated, 2 language, 3 language and country.
+fn locale_rank(tag: str, lang: str) -> u64 {
+    if tag.is_empty() { return 1 }
+    if lang.is_empty() { return 0 }
+    if tag == lang { return 3 }
+    let short = lang.find("_") ?? lang.len()
+    if tag == lang[0..short] { 2 } else { 0 }
+}
+
+/// Undoes the `\s \n \t \r \\` escapes of a desktop entry string.
+fn unescape(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let out = ""
+    let esc = false
+    for ch in text.chars() {
+        if esc {
+            match ch {
+                's' => out.push(" ")
+                'n' => out.push("\n")
+                't' => out.push("\t")
+                'r' => out.push("\r")
+                '\\' => out.push("\\")
+                _ => {
+                    out.push("\\")
+                    std.text.push_scalar(mut out, ch)
+                }
+            }
+            esc = false
+        } else if ch == '\\' {
+            esc = true
+        } else {
+            std.text.push_scalar(mut out, ch)
+        }
+    }
+    out
+}
+
+fn split_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(";") {
+        let item = part.trim()
+        if !item.is_empty() { out.push(unescape(item)) }
+    }
+    out
+}
+
+fn overlaps(a: [str], b: [str]) -> bool {
+    for x in a { for y in b { if x == y { return true } } }
+    false
+}
+
+/// Reads one desktop entry. `.None` unless it is an application with a name.
+pub fn parse(id: str, path: str, text: str, loc: Locale) -> Option<App> {
+    let app = App { id: id.clone(), path: path.clone(), name: "", plain_name: "" }
+    let kind = "Application"
+    let name_rank: u64 = 0
+    let kw_rank: u64 = 0
+    let group = ""
+    let order: Vec<str> = []
+    let action_rank: u64 = 0
+    let actions: Map<str, Action> = Map.new()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            group = line[1..line.len() - 1].clone()
+            action_rank = 0
+            continue
+        }
+        let eq = line.find("=") ?? { continue }
+        let key = line[0..eq].trim()
+        let value = line[eq + 1..line.len()].trim()
+        let tag = ""
+        if key.ends_with("]") {
+            let open = key.find("[") ?? { continue }
+            tag = key[open + 1..key.len() - 1].clone()
+            key = key[0..open].clone()
+        }
+        let rank = locale_rank(tag, loc.lang)
+        if rank == 0 { continue }
+        if group == "Desktop Entry" {
+            match key {
+                "Type" => kind = value.clone()
+                "Name" => {
+                    if tag.is_empty() { app.plain_name = unescape(value) }
+                    if rank > name_rank {
+                        name_rank = rank
+                        app.name = unescape(value)
+                    }
+                }
+                "Keywords" => if rank > kw_rank {
+                    kw_rank = rank
+                    app.keywords = split_list(value)
+                }
+                "Icon" => if app.icon.is_empty() || !tag.is_empty() { app.icon = unescape(value) }
+                "Exec" => app.exec = unescape(value)
+                "TryExec" => app.try_exec = unescape(value)
+                "Path" => app.workdir = unescape(value)
+                "StartupWMClass" => app.wm_class = unescape(value)
+                "Categories" => app.categories = split_list(value)
+                "Terminal" => app.terminal = value == "true"
+                "NoDisplay" | "Hidden" => if value == "true" { app.shown = false }
+                "OnlyShowIn" => if !overlaps(split_list(value), loc.desktops) { app.shown = false }
+                "NotShowIn" => if overlaps(split_list(value), loc.desktops) { app.shown = false }
+                "Actions" => order = split_list(value)
+                _ => ()
+            }
+        } else if group.starts_with("Desktop Action ") {
+            let act_id = group[15..group.len()].clone()
+            let act = actions.remove(act_id) ?? Action { name: "", exec: "" }
+            if key == "Name" && rank > action_rank {
+                action_rank = rank
+                act.name = unescape(value)
+            }
+            if key == "Exec" { act.exec = unescape(value) }
+            actions.insert(move act_id, move act)
+        }
+    }
+    if kind != "Application" || app.name.is_empty() { return .None }
+    for act_id in order {
+        if actions.remove(act_id) is .Some(act) {
+            if !act.name.is_empty() && !act.exec.is_empty() { app.actions.push(move act) }
+        }
+    }
+    .Some(move app)
+}
+
+fn scan(dir: str, prefix: str, loc: Locale, depth: u64, mut seen: Set<str>, mut out: Vec<App>) needs { std.sys.Fs } {
+    if depth > 6 { return }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let path = "$dir/${e.name}"
+        if e.name.ends_with(".desktop") {
+            let id = "$prefix${e.name}"
+            if !seen.insert(id.clone()) { continue }
+            let text = std.sys.Fs.read_text(path) ?? { continue }
+            if parse(id, path, text, loc) is .Some(app) { out.push(move app) }
+        } else if !e.name.contains(".") {
+            scan(path, "$prefix${e.name}-", loc, depth + 1, mut seen, mut out)
+        }
+    }
+}
+
+/// Every application in `dirs`; an id in an earlier directory hides the same id in a later one.
+pub fn load_all(dirs: [str], loc: Locale) -> Vec<App> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<App> = []
+    for d in dirs { scan("$d/applications", "", loc, 0, mut seen, mut out) }
+    out
+}
+
+/// The command `name` resolves to on `path` (a `PATH` value), if there is one.
+pub fn find_program(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if name.starts_with("/") {
+        return if std.sys.Fs.exists(name) ?? false { .Some(name.clone()) } else { .None }
+    }
+    for dir in path.split(":") {
+        if dir.is_empty() { continue }
+        let full = "$dir/$name"
+        if std.sys.Fs.exists(full) ?? false { return .Some(full) }
+    }
+    .None
+}
+
+/// Splits an `Exec` line into arguments, dropping field codes except `%c`, `%k` and `%i`.
+pub fn exec_args(app: App, exec: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let started = false
+    let quoted = false
+    let esc = false
+    let code = false
+    for ch in exec.chars() {
+        if code {
+            code = false
+            match ch {
+                '%' => cur.push("%")
+                'c' => cur.push(app.name)
+                'k' => cur.push(app.path)
+                'i' => if !app.icon.is_empty() {
+                    out.push("--icon")
+                    cur.push(app.icon)
+                }
+                _ => ()
+            }
+        } else if esc {
+            esc = false
+            std.text.push_scalar(mut cur, ch)
+        } else if ch == '\\' && quoted {
+            esc = true
+        } else if ch == '"' {
+            quoted = !quoted
+            started = true
+        } else if ch == '%' {
+            code = true
+        } else if (ch == ' ' || ch == '\t') && !quoted {
+            if started || !cur.is_empty() { out.push(cur.clone()) }
+            cur = ""
+            started = false
+        } else {
+            std.text.push_scalar(mut cur, ch)
+        }
+    }
+    if started || !cur.is_empty() { out.push(cur) }
+    out
+}
+
+const SAMPLE: str = "[Desktop Entry]\nType=Application\nName=Files\nName[de]=Dateien\nName[de_AT]=Dateien AT\nIcon=folder\nExec=files --name \"My App\" %U\nKeywords=browse;disk;\nActions=new;gone;\n[Desktop Action new]\nName=New Window\nExec=files --new\n"
+
+test "translations pick the closest language" {
+    let de = Locale { lang: "de_CH" }
+    let .Some(a) = parse("f.desktop", "/f", SAMPLE, de) else { fail std.Malformed { at: 0 } }
+    assert a.name == "Dateien"
+    assert a.plain_name == "Files"
+    let .Some(b) = parse("f.desktop", "/f", SAMPLE, Locale { lang: "de_AT" }) else { fail std.Malformed { at: 0 } }
+    assert b.name == "Dateien AT"
+    let .Some(c) = parse("f.desktop", "/f", SAMPLE, Locale {}) else { fail std.Malformed { at: 0 } }
+    assert c.name == "Files"
+    assert c.keywords == ["browse", "disk"]
+    assert c.actions == [Action { name: "New Window", exec: "files --new" }]
+}
+
+test "exec lines split like a shell and lose field codes" {
+    let .Some(a) = parse("f.desktop", "/f", SAMPLE, Locale {}) else { fail std.Malformed { at: 0 } }
+    assert exec_args(a, a.exec) == ["files", "--name", "My App"]
+    assert exec_args(a, "sh -c \"echo \\\"hi\\\" 100%%\"") == ["sh", "-c", "echo \"hi\" 100%"]
+    assert exec_args(a, "x --title %c") == ["x", "--title", "Files"]
+}
+
+test "entries for other desktops are hidden" {
+    let kde = Locale { desktops: ["KDE"] }
+    let text = "[Desktop Entry]\nName=X\nOnlyShowIn=GNOME;\n"
+    let .Some(a) = parse("x.desktop", "/x", text, kde) else { fail std.Malformed { at: 0 } }
+    assert !a.shown
+    let .Some(b) = parse("x.desktop", "/x", "[Desktop Entry]\nName=X\nOnlyShowIn=GNOME;KDE;\n", kde) else { fail std.Malformed { at: 0 } }
+    assert b.shown
+    assert parse("x.desktop", "/x", "[Desktop Entry]\nType=Link\nName=X\n", kde) is .None
+}
+
+test "a user entry hides the system one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/applications/kde")?
+        std.sys.Fs.make_dir_all("/b/applications")?
+        std.sys.write_text("/a/applications/x.desktop", "[Desktop Entry]\nName=Mine\n")?
+        std.sys.write_text("/b/applications/x.desktop", "[Desktop Entry]\nName=Theirs\n")?
+        std.sys.write_text("/a/applications/kde/y.desktop", "[Desktop Entry]\nName=Nested\n")?
+        let apps = load_all(["/a", "/b"], Locale {})
+        assert apps.len() == 2
+        assert apps[0].id == "kde-y.desktop"
+        assert apps[1].name == "Mine"
+    }
+}

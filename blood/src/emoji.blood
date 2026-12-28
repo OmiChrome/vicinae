@@ -1,0 +1,155 @@
+/// Color emoji from a bitmap font such as Noto Color Emoji, whose glyphs are PNGs in its `CBDT`
+/// table. Blood's `ui` draws text in one ink, so the launcher shows emoji as images.
+namespace vicinae.emoji
+
+pub struct Font {
+    data: Vec<u8> = Vec.new()
+    cmap: u64 = 0
+    cblc: u64 = 0
+    cbdt: u64 = 0
+    gsub: u64 = 0
+}
+
+fn Font.u16(f: Font, at: u64) -> u64 {
+    if at + 2 > f.data.len() { return 0 }
+    (f.data[at].to_u64() << 8) | f.data[at + 1].to_u64()
+}
+
+fn Font.u32(f: Font, at: u64) -> u64 { (f.u16(at) << 16) | f.u16(at + 2) }
+
+/// The bitmap emoji font in `data`, or nothing when it is some other kind of font.
+pub fn Font.parse(move data: Vec<u8>) -> Option<Font> {
+    let f = Font { data }
+    for i in 0..f.u16(4) {
+        let at = 12 + 16 * i
+        let start = f.u32(at + 8)
+        match f.u32(at) {
+            0x636d6170 => f.cmap = start
+            0x43424c43 => f.cblc = start
+            0x43424454 => f.cbdt = start
+            0x47535542 => f.gsub = start
+            _ => ()
+        }
+    }
+    let map: u64 = 0
+    for i in 0..f.u16(f.cmap + 2) {
+        let sub = f.cmap + f.u32(f.cmap + 8 + 8 * i)
+        if f.u16(sub) == 12 { map = sub }
+    }
+    f.cmap = map
+    if map == 0 || f.cblc == 0 || f.cbdt == 0 { .None } else { .Some(move f) }
+}
+
+fn Font.glyph(f: Font, ch: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = f.u32(f.cmap + 12)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = f.cmap + 16 + 12 * mid
+        if ch < f.u32(at) {
+            hi = mid
+        } else if ch > f.u32(at + 4) {
+            lo = mid + 1
+        } else {
+            return f.u32(at + 8) + ch - f.u32(at)
+        }
+    }
+    0
+}
+
+/// The place of glyph `g` in the coverage table at `at`.
+fn Font.covered(f: Font, at: u64, g: u64) -> Option<u64> {
+    let n = f.u16(at + 2)
+    if f.u16(at) == 1 {
+        for i in 0..n { if f.u16(at + 4 + 2 * i) == g { return .Some(i) } }
+        return .None
+    }
+    for i in 0..n {
+        let r = at + 4 + 6 * i
+        if g >= f.u16(r) && g <= f.u16(r + 2) { return .Some(f.u16(r + 4) + g - f.u16(r)) }
+    }
+    .None
+}
+
+/// Joins the ligature that starts at `run[i]` under the substitution table at `sub`.
+fn Font.join(f: Font, sub: u64, mut run: Vec<u64>, i: u64) {
+    let .Some(c) = f.covered(sub + f.u16(sub + 2), run[i]) else { return }
+    let set = sub + f.u16(sub + 6 + 2 * c)
+    for k in 0..f.u16(set) {
+        let lig = set + f.u16(set + 2 + 2 * k)
+        let n = f.u16(lig + 2)
+        if n == 0 || i + n > run.len() { continue }
+        let same = true
+        for j in 1..n { if run[i + j] != f.u16(lig + 2 + 2 * j) { same = false } }
+        if !same { continue }
+        let next: Vec<u64> = []
+        for j in 0..i { next.push(run[j]) }
+        next.push(f.u16(lig))
+        for j in i + n..run.len() { next.push(run[j]) }
+        run = move next
+        return
+    }
+}
+
+/// Glyphs for `text` after the font's ligatures, which build flags, skin tones and families.
+fn Font.shape(f: Font, text: str) -> Vec<u64> {
+    let run: Vec<u64> = []
+    for ch in text.chars() { if ch != 0xfe0f { run.push(f.glyph(ch.to_u64())) } }
+    if f.gsub == 0 { return run }
+    let list = f.gsub + f.u16(f.gsub + 8)
+    for l in 0..f.u16(list) {
+        let lookup = list + f.u16(list + 2 + 2 * l)
+        for t in 0..f.u16(lookup + 4) {
+            let sub = lookup + f.u16(lookup + 6 + 2 * t)
+            let kind = f.u16(lookup)
+            if kind == 7 {
+                kind = f.u16(sub + 2)
+                sub += f.u32(sub + 4)
+            }
+            if kind != 4 { continue }
+            let i: u64 = 0
+            while i < run.len() {
+                f.join(sub, mut run, i)
+                i += 1
+            }
+        }
+    }
+    run
+}
+
+/// The PNG of the glyph that all of `text` forms.
+pub fn Font.png(f: Font, text: str) -> Option<Vec<u8>> {
+    let run = f.shape(text)
+    if run.len() != 1 || run[0] == 0 { return .None }
+    let g = run[0]
+    let subs = f.cblc + f.u32(f.cblc + 8)
+    for i in 0..f.u32(f.cblc + 16) {
+        let first = f.u16(subs + 8 * i)
+        if g < first || g > f.u16(subs + 8 * i + 2) { continue }
+        let at = subs + f.u32(subs + 8 * i + 4)
+        let n = g - first
+        let (from, to) = match f.u16(at) {
+            1 => (f.u32(at + 8 + 4 * n), f.u32(at + 12 + 4 * n))
+            3 => (f.u16(at + 8 + 2 * n), f.u16(at + 10 + 2 * n))
+            _ => return .None
+        }
+        // Glyph metrics come before the image in formats 17 and 18.
+        let skip: u64 = match f.u16(at + 2) {
+            17 => 5
+            18 => 8
+            19 => 0
+            _ => return .None
+        }
+        if to <= from { return .None }
+        let png = f.cbdt + f.u32(at + 4) + from + skip
+        let end = png + 4 + f.u32(png)
+        if end > f.data.len() { return .None }
+        return .Some(f.data[png + 4..end].to_vec())
+    }
+    .None
+}
+
+test "fonts without bitmaps are turned down" {
+    assert Font.parse(Vec.new()) is .None
+    assert Font.parse([0u8, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x63, 0x6d, 0x61, 0x70]) is .None
+}
