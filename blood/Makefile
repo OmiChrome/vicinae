@@ -2,7 +2,7 @@ PREFIX ?= $(HOME)/.local
 SHARE = $(PREFIX)/share/vicinae-blood
 UNITS = $(HOME)/.config/systemd/user
 
-.PHONY: build check test assets install uninstall clean
+.PHONY: build check assets appimage install uninstall clean
 
 build:
 	blood build vicinae.main -o vicinae
@@ -27,9 +27,12 @@ install: build
 	mkdir -p $(UNITS)
 	sed 's|@BIN@|$(PREFIX)/bin/vicinae-blood|' assets/vicinae-blood.service > $(UNITS)/vicinae-blood.service
 
+appimage: build
+	tools/appimage.sh
+
 uninstall:
 	rm -f $(PREFIX)/bin/vicinae-blood $(UNITS)/vicinae-blood.service
 	rm -rf $(SHARE)
 
 clean:
-	rm -rf vicinae share
+	rm -rf vicinae share vicinae-blood-x86_64.AppImage

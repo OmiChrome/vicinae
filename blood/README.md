@@ -32,6 +32,8 @@ systemctl --user enable --now vicinae-blood
 
 To try it without installing, run `make build && ./vicinae server`, and `./vicinae toggle` in another terminal.
 
+`make appimage` packs everything into one file, `vicinae-blood-x86_64.AppImage`, which takes the same commands. It needs `patchelf` and [appimagetool](https://github.com/AppImage/appimagetool), and runs on x86-64 CPUs with AVX2 and distributions with the build machine's glibc or newer.
+
 ## Shortcut
 
 In System Settings → Keyboard → Shortcuts, choose Add New → Command, enter `~/.local/bin/vicinae-blood toggle` with its full path, and assign a key. KRunner owns Alt+Space by default, so clear it there first if you want that key.
